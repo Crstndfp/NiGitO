@@ -1,13 +1,15 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     PathPromptOptions, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window, div,
 };
-use nigito_core::{CommitOid, RefScope, ThemeTokens};
+use nigito_core::{CommitOid, FileListViewMode, RefScope, ThemeTokens};
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 
+use crate::diff_view::render_diff_viewport;
 use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
 use crate::refs_sidebar::render_refs_sidebar;
@@ -17,11 +19,14 @@ use crate::theme::GpuiTheme;
 use crate::toolbar::render_toolbar;
 use crate::welcome::render_welcome_view;
 
+/// Debounced background worktree poll interval (skips automatically if `.git/index.lock` exists).
+const WORKTREE_WATCH_INTERVAL: Duration = Duration::from_millis(1_500);
+
 /// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell:
 /// - Top Tab Bar (multi-repo tabs with close `×`, `+ Open` native folder picker, Light/Dark toggle)
 /// - Contextual Action Toolbar (Repo/Branch breadcrumb, Refresh, Undo/Redo, Fetch, Pull, Push, Branch, Stash/Pop)
 /// - Optional Security Audit & Error banners
-/// - 3-Pane Workspace (Left Refs Sidebar | Center Virtualized GPU DAG | Right Inspector) or Welcome screen
+/// - 3-Pane Workspace (Left Refs | Center Virtualized GPU DAG or Inline Diff | Right Staging & Commit) or Welcome screen
 /// - Compact Bottom Status Bar
 pub struct NiGiToShell {
     workspace: WorkspaceManager,
@@ -29,6 +34,8 @@ pub struct NiGiToShell {
     status_error: Option<String>,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
+    summary_focus: FocusHandle,
+    description_focus: FocusHandle,
 }
 
 impl NiGiToShell {
@@ -38,12 +45,32 @@ impl NiGiToShell {
         settings_store: JsonFileSettingsStore,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Lightweight debounced watcher loop that refreshes // WIP only when disk status changes.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WORKTREE_WATCH_INTERVAL).await;
+                let keep_running = this
+                    .update(cx, |shell, cx| {
+                        if shell.workspace.poll_active_worktree_if_unlocked() {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             workspace,
             settings_store,
             status_error: None,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
+            summary_focus: cx.focus_handle(),
+            description_focus: cx.focus_handle(),
         }
     }
 
@@ -60,6 +87,16 @@ impl NiGiToShell {
     #[must_use]
     pub fn filter_focus_handle(&self) -> FocusHandle {
         self.filter_focus.clone()
+    }
+
+    #[must_use]
+    pub fn summary_focus_handle(&self) -> FocusHandle {
+        self.summary_focus.clone()
+    }
+
+    #[must_use]
+    pub fn description_focus_handle(&self) -> FocusHandle {
+        self.description_focus.clone()
     }
 
     fn persist_settings(&self) {
@@ -126,6 +163,7 @@ impl NiGiToShell {
 
     pub fn select_commit(&mut self, commit_idx: usize, cx: &mut Context<Self>) {
         if let Some(session) = self.workspace.active_tab_mut() {
+            session.clear_inline_diff();
             session.selected_commit_index = Some(commit_idx);
             cx.notify();
         }
@@ -136,8 +174,8 @@ impl NiGiToShell {
             return;
         };
         if let Some(commit_idx) = session.find_commit_index(target) {
+            session.clear_inline_diff();
             session.selected_commit_index = Some(commit_idx);
-            // Row 0 is // WIP, so commit `commit_idx` sits at `commit_idx + 1`.
             self.graph_scroll_handle
                 .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
             cx.notify();
@@ -185,6 +223,151 @@ impl NiGiToShell {
             session.refs_filter.push_str(text);
             cx.notify();
         }
+    }
+
+    // --- Staging, Diff & Commit Composer handlers (Hito 3) ---
+
+    pub fn set_file_view_mode(&mut self, mode: FileListViewMode, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.file_view_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn select_diff_file(&mut self, path: PathBuf, staged: bool, cx: &mut Context<Self>) {
+        match self.workspace.select_diff_file_active(path, staged) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn clear_diff(&mut self, cx: &mut Context<Self>) {
+        self.workspace.clear_diff_active();
+        cx.notify();
+    }
+
+    pub fn stage_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.workspace.stage_file_active(&path) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn stage_all(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.stage_all_active() {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn unstage_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.workspace.unstage_file_active(&path) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.unstage_all_active() {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn discard_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.workspace.discard_file_active(&path) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_commit_amend(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.commit_amend = !session.commit_amend;
+            if session.commit_amend
+                && session.commit_summary.is_empty()
+                && let Some(head_commit) = session.commits.first()
+            {
+                session.commit_summary = head_commit.subject.clone();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn focus_commit_summary(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.summary_focus.focus(window, cx);
+    }
+
+    pub fn focus_commit_description(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.description_focus.focus(window, cx);
+    }
+
+    pub fn handle_commit_summary_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab_mut() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "backspace" {
+            session.commit_summary.pop();
+            cx.notify();
+        } else if key == "escape" {
+            session.commit_summary.clear();
+            cx.notify();
+        } else if key == "enter" && event.keystroke.modifiers.control {
+            self.submit_commit(cx);
+        } else if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            session.commit_summary.push_str(text);
+            cx.notify();
+        }
+    }
+
+    pub fn handle_commit_description_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab_mut() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "backspace" {
+            session.commit_description.pop();
+            cx.notify();
+        } else if key == "enter" {
+            if event.keystroke.modifiers.control {
+                self.submit_commit(cx);
+            } else {
+                session.commit_description.push('\n');
+                cx.notify();
+            }
+        } else if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            session.commit_description.push_str(text);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_commit(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.commit_active() {
+            Ok(_) => {
+                self.status_error = None;
+                self.graph_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+            }
+            Err(err) => {
+                self.status_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
     }
 
     /// Launches the native OS directory picker (`xdg-desktop-portal` on CachyOS KDE)
@@ -319,6 +502,14 @@ impl Render for NiGiToShell {
         }
 
         if let Some(session) = self.workspace.active_tab() {
+            let center_pane = if let (Some(diff), Some((_, staged))) =
+                (&session.selected_diff, &session.selected_diff_target)
+            {
+                render_diff_viewport(diff, *staged, theme, cx).into_any_element()
+            } else {
+                render_graph_viewport(self, session, theme, cx).into_any_element()
+            };
+
             root = root.child(
                 div()
                     .flex()
@@ -327,8 +518,8 @@ impl Render for NiGiToShell {
                     .size_full()
                     .overflow_hidden()
                     .child(render_refs_sidebar(self, session, theme, cx))
-                    .child(render_graph_viewport(self, session, theme, cx))
-                    .child(render_inspector_panel(session, theme)),
+                    .child(center_pane)
+                    .child(render_inspector_panel(self, session, theme, cx)),
             );
         } else {
             root = root.child(render_welcome_view(self, theme, cx));

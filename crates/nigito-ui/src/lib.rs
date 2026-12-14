@@ -1,5 +1,6 @@
 //! Native GPUI presentation layer for NiGiTo (Linear / Zed aesthetic, Light & Dark themes).
 
+pub mod diff_view;
 pub mod graph_view;
 pub mod inspector;
 pub mod refs_sidebar;

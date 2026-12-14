@@ -324,23 +324,17 @@ impl GitReadPort for GixGitReader {
         Ok(CommitPage { commits, has_more })
     }
 
-    fn read_worktree_status(&self, _repo_path: &Path) -> CoreResult<WorktreeStatus> {
-        // Implemented in Hito 3 (Staging & Inline Diff).
-        Ok(WorktreeStatus::default())
+    fn read_worktree_status(&self, repo_path: &Path) -> CoreResult<WorktreeStatus> {
+        crate::diff::read_worktree_status_porcelain(repo_path)
     }
 
     fn read_file_inline_diff(
         &self,
-        _repo_path: &Path,
+        repo_path: &Path,
         file_path: &Path,
-        _staged: bool,
+        staged: bool,
     ) -> CoreResult<FileDiff> {
-        // Implemented in Hito 3 (Staging & Inline Diff).
-        Ok(FileDiff {
-            path: file_path.to_path_buf(),
-            is_binary: false,
-            hunks: Vec::new(),
-        })
+        crate::diff::read_inline_diff(repo_path, file_path, staged)
     }
 
     fn list_stashes(&self, _repo_path: &Path) -> CoreResult<Vec<StashEntry>> {

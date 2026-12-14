@@ -1,12 +1,218 @@
-use gpui::{IntoElement, ParentElement, Styled, div, px};
-use nigito_session::TabSession;
+use std::path::PathBuf;
 
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use nigito_core::{ChangedFile, FileChangeStatus, FileListViewMode};
+use nigito_session::{FileTreeRow, TabSession, build_file_tree_rows};
+
+use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
+fn status_badge(status: FileChangeStatus, theme: GpuiTheme) -> (&'static str, gpui::Rgba) {
+    match status {
+        FileChangeStatus::Added => ("A", theme.git_added),
+        FileChangeStatus::Untracked => ("?", theme.git_added),
+        FileChangeStatus::Modified => ("M", theme.git_modified),
+        FileChangeStatus::Deleted => ("D", theme.git_deleted),
+        FileChangeStatus::Renamed => ("R", theme.accent_primary),
+        FileChangeStatus::Conflicted => ("!", theme.git_deleted),
+    }
+}
+
+fn render_file_row(
+    id_prefix: &'static str,
+    idx: usize,
+    file: &ChangedFile,
+    label: String,
+    indent_px: f32,
+    staged: bool,
+    is_selected: bool,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
+    let (badge_text, badge_color) = status_badge(file.status, theme);
+    let diff_path: PathBuf = file.path.clone();
+    let stage_path: PathBuf = file.path.clone();
+    let discard_path: PathBuf = file.path.clone();
+
+    div()
+        .id((id_prefix, idx))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .pl(px(8.0 + indent_px))
+        .pr_2()
+        .py_1()
+        .rounded_sm()
+        .bg(if is_selected {
+            theme.bg_active
+        } else {
+            theme.bg_panel
+        })
+        .hover(move |s| s.bg(theme.bg_hover))
+        .text_xs()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _ev, _win, cx| {
+            this.select_diff_file(diff_path.clone(), staged, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(div().w(px(14.0)).text_color(badge_color).child(badge_text))
+                .child(div().text_color(theme.text_primary).child(label)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .when(!staged, |el| {
+                    el.child(
+                        div()
+                            .id(("discard-file-btn", idx))
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.bg_elevated).text_color(theme.git_deleted))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.discard_file(discard_path.clone(), cx);
+                            }))
+                            .child("↺"),
+                    )
+                })
+                .child(
+                    div()
+                        .id((if staged { "unstage-file-btn" } else { "stage-file-btn" }, idx))
+                        .px_1p5()
+                        .rounded_sm()
+                        .bg(theme.bg_elevated)
+                        .text_color(theme.text_secondary)
+                        .hover(move |s| s.bg(theme.accent_soft).text_color(theme.text_primary))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            if staged {
+                                this.unstage_file(stage_path.clone(), cx);
+                            } else {
+                                this.stage_file(stage_path.clone(), cx);
+                            }
+                        }))
+                        .child(if staged { "−" } else { "+" }),
+                ),
+        )
+}
+
+fn render_file_section(
+    id_prefix: &'static str,
+    files: &[ChangedFile],
+    staged: bool,
+    session: &TabSession,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
+    let mut list = div().flex().flex_col().gap_0p5();
+
+    if files.is_empty() {
+        return list.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(if staged {
+                    "No staged files"
+                } else {
+                    "Working tree clean"
+                }),
+        );
+    }
+
+    match session.file_view_mode {
+        FileListViewMode::Path => {
+            for (idx, file) in files.iter().enumerate() {
+                let is_selected = session
+                    .selected_diff_target
+                    .as_ref()
+                    .is_some_and(|(p, s)| p == &file.path && *s == staged);
+                list = list.child(render_file_row(
+                    id_prefix,
+                    idx,
+                    file,
+                    file.path.display().to_string(),
+                    0.0,
+                    staged,
+                    is_selected,
+                    theme,
+                    cx,
+                ));
+            }
+        }
+        FileListViewMode::Tree => {
+            let tree_rows = build_file_tree_rows(files);
+            for (idx, row) in tree_rows.into_iter().enumerate() {
+                match row {
+                    FileTreeRow::Folder { depth, name } => {
+                        list = list.child(
+                            div()
+                                .pl(px(8.0 + (depth as f32) * 12.0))
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(format!("▾ {name}/")),
+                        );
+                    }
+                    FileTreeRow::File {
+                        depth,
+                        file_name,
+                        entry,
+                    } => {
+                        let is_selected = session
+                            .selected_diff_target
+                            .as_ref()
+                            .is_some_and(|(p, s)| p == &entry.path && *s == staged);
+                        list = list.child(render_file_row(
+                            id_prefix,
+                            idx,
+                            &entry,
+                            file_name,
+                            (depth as f32) * 12.0,
+                            staged,
+                            is_selected,
+                            theme,
+                            cx,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    list
+}
+
 /// Renders the right contextual Inspector:
-/// - `// WIP` mode: Unstaged / Staged file lists + Commit Composer (wired to `gix` status & diff in Hito 3).
 /// - Historical Commit mode: full Commit Details (SHA, author, refs, parents, subject & body).
-pub fn render_inspector_panel(session: &TabSession, theme: GpuiTheme) -> impl IntoElement {
+/// - `// WIP` mode: interactive Unstaged/Staged lists (`Path` | `Tree`), whole-file Stage/Unstage/Discard,
+///   and Commit Composer with 72-char counter & `Amend`.
+pub fn render_inspector_panel(
+    shell: &NiGiToShell,
+    session: &TabSession,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
     if let Some(commit) = session.selected_commit() {
         let refs_on_commit = session
             .refs_by_commit
@@ -44,7 +250,7 @@ pub fn render_inspector_panel(session: &TabSession, theme: GpuiTheme) -> impl In
         return div()
             .flex()
             .flex_col()
-            .w(px(340.0))
+            .w(px(356.0))
             .h_full()
             .p_3()
             .gap_3()
@@ -122,24 +328,42 @@ pub fn render_inspector_panel(session: &TabSession, theme: GpuiTheme) -> impl In
                     ),
             )
             .child(refs_row)
-            .child(
-                div()
-                    .mt_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child("Changed files & inline diff viewer arrive in Hito 3."),
-            );
+            .into_any_element();
     }
 
     // // WIP Staging & Commit Composer mode
+    let unstaged_count = session.worktree_status.unstaged.len();
+    let staged_count = session.worktree_status.staged.len();
+    let total_changes = session.worktree_status.total_changes();
+    let is_path_mode = session.file_view_mode == FileListViewMode::Path;
+
+    let summary_len = session.commit_summary.chars().count();
+    let counter_color = if summary_len > 72 {
+        theme.git_deleted
+    } else if summary_len > 50 {
+        theme.git_modified
+    } else {
+        theme.text_muted
+    };
+
+    let can_commit =
+        !session.commit_summary.trim().is_empty() && (staged_count > 0 || session.commit_amend);
+    let commit_cta_label = if session.commit_amend {
+        "Amend Previous Commit".to_string()
+    } else if staged_count == 0 {
+        "Stage Changes to Commit".to_string()
+    } else {
+        format!("Commit {staged_count} Staged File(s)")
+    };
+
+    let summary_focus = shell.summary_focus_handle();
+    let desc_focus = shell.description_focus_handle();
+
     div()
         .flex()
         .flex_col()
         .justify_between()
-        .w(px(340.0))
+        .w(px(356.0))
         .h_full()
         .bg(theme.bg_panel)
         .border_l_1()
@@ -148,31 +372,185 @@ pub fn render_inspector_panel(session: &TabSession, theme: GpuiTheme) -> impl In
             div()
                 .flex()
                 .flex_col()
-                .p_3()
-                .gap_3()
+                .flex_1()
+                .overflow_hidden()
                 .child(
+                    // Header: count + Path | Tree toggle
                     div()
-                        .text_xs()
-                        .text_color(theme.text_primary)
-                        .child(format!(
-                            "Working Tree on {} (Path | Tree)",
-                            session.tab.active_branch
-                        )),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(format!("{total_changes} changes")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("view-mode-path-btn")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(if is_path_mode {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.bg_elevated
+                                        })
+                                        .text_xs()
+                                        .text_color(if is_path_mode {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.set_file_view_mode(FileListViewMode::Path, cx);
+                                        }))
+                                        .child("Path"),
+                                )
+                                .child(
+                                    div()
+                                        .id("view-mode-tree-btn")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(if !is_path_mode {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.bg_elevated
+                                        })
+                                        .text_xs()
+                                        .text_color(if !is_path_mode {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.set_file_view_mode(FileListViewMode::Tree, cx);
+                                        }))
+                                        .child("Tree"),
+                                ),
+                        ),
                 )
                 .child(
+                    // Scrollable Unstaged & Staged sections
                     div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Unstaged Files (0)"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Staged Files (0)"),
+                        .id("staging-files-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .p_2p5()
+                        .gap_3()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(format!("UNSTAGED FILES ({unstaged_count})")),
+                                        )
+                                        .when(unstaged_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("stage-all-btn")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.bg_elevated)
+                                                    .hover(move |s| s.bg(theme.bg_hover))
+                                                    .text_xs()
+                                                    .text_color(theme.git_added)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.stage_all(cx);
+                                                    }))
+                                                    .child("Stage All"),
+                                            )
+                                        }),
+                                )
+                                .child(render_file_section(
+                                    "unstaged-row",
+                                    &session.worktree_status.unstaged,
+                                    false,
+                                    session,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(format!("STAGED FILES ({staged_count})")),
+                                        )
+                                        .when(staged_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("unstage-all-btn")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.bg_elevated)
+                                                    .hover(move |s| s.bg(theme.bg_hover))
+                                                    .text_xs()
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.unstage_all(cx);
+                                                    }))
+                                                    .child("Unstage All"),
+                                            )
+                                        }),
+                                )
+                                .child(render_file_section(
+                                    "staged-row",
+                                    &session.worktree_status.staged,
+                                    true,
+                                    session,
+                                    theme,
+                                    cx,
+                                )),
+                        ),
                 ),
         )
         .child(
+            // Commit Composer
             div()
                 .flex()
                 .flex_col()
@@ -182,25 +560,123 @@ pub fn render_inspector_panel(session: &TabSession, theme: GpuiTheme) -> impl In
                 .border_color(theme.border_subtle)
                 .child(
                     div()
-                        .px_2()
-                        .py_1()
+                        .id("commit-amend-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.toggle_commit_amend(cx);
+                        }))
+                        .child(if session.commit_amend { "[x]" } else { "[ ]" })
+                        .child("Amend previous commit"),
+                )
+                .child(
+                    div()
+                        .id("commit-summary-input")
+                        .track_focus(&summary_focus)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2p5()
+                        .py_1p5()
                         .rounded_md()
                         .bg(theme.bg_canvas)
                         .border_1()
                         .border_color(theme.border_subtle)
                         .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("Commit summary (72)"),
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.focus_commit_summary(window, cx);
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
+                            this.handle_commit_summary_key(event, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(if session.commit_summary.is_empty() {
+                                    theme.text_muted
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(if session.commit_summary.is_empty() {
+                                    "Commit summary (click & type)".to_string()
+                                } else {
+                                    session.commit_summary.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .pl_2()
+                                .text_color(counter_color)
+                                .child(format!("{summary_len}/72")),
+                        ),
                 )
                 .child(
                     div()
+                        .id("commit-description-input")
+                        .track_focus(&desc_focus)
+                        .min_h(px(54.0))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_xs()
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.focus_commit_description(window, cx);
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
+                            this.handle_commit_description_key(event, cx);
+                        }))
+                        .text_color(if session.commit_description.is_empty() {
+                            theme.text_muted
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child(if session.commit_description.is_empty() {
+                            "Description (optional)".to_string()
+                        } else {
+                            session.commit_description.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("commit-submit-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .px_3()
                         .py_1p5()
                         .rounded_md()
-                        .bg(theme.accent_primary)
+                        .bg(if can_commit {
+                            theme.accent_primary
+                        } else {
+                            theme.bg_elevated
+                        })
                         .text_xs()
-                        .text_color(theme.accent_text_on_solid)
-                        .child("Stage Changes to Commit"),
+                        .text_color(if can_commit {
+                            theme.accent_text_on_solid
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(can_commit, |el| {
+                            el.cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.submit_commit(cx);
+                                }))
+                        })
+                        .child(commit_cta_label),
                 ),
         )
+        .into_any_element()
 }

@@ -4,13 +4,17 @@
 //! - Fast lock-free reads via `gitoxide` (`gix`) (`GixGitReader`).
 //! - Sanitized system `git` CLI subprocesses (never via shell) for remote/write ops (Hito 3–4).
 
+pub mod command;
+pub mod diff;
 pub mod reader;
+pub mod staging;
 
 use std::path::Path;
 
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
 
 pub use reader::GixGitReader;
+pub use staging::SanitizedGitStaging;
 
 /// Verifies that a directory contains a Git repository without invoking external shells.
 pub fn validate_local_git_repository(path: &Path) -> CoreResult<RepositoryTab> {

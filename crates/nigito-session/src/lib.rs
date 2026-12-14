@@ -1,23 +1,26 @@
 #![forbid(unsafe_code)]
 
 //! Multi-tab repository session lifecycle, workspace persistence,
-//! paginated commit graph caching, and per-tab Undo/Redo orchestration.
+//! paginated commit graph caching, staging/diff state, and per-tab Undo/Redo orchestration.
 
 pub mod settings;
+pub mod tree_view;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nigito_core::{
-    BranchRef, CommitOid, CommitPageRequest, CommitSummary, CoreResult, FileListViewMode,
-    GitReadPort, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab,
-    SecurityFinding, ThemeMode, UndoLedger,
+    BranchRef, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult, FileDiff,
+    FileListViewMode, GitReadPort, GitStagingPort, RefScope, RemoteInfo, RepoId,
+    RepoSecurityAuditor, RepositoryTab, SecurityFinding, ThemeMode, UndoActionKind, UndoEntry,
+    UndoLedger, WorktreeStatus,
 };
-use nigito_git::{GixGitReader, validate_local_git_repository};
+use nigito_git::{GixGitReader, SanitizedGitStaging, validate_local_git_repository};
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
 use nigito_security::LocalConfigSecurityAuditor;
 
 pub use settings::{AppSettings, JsonFileSettingsStore, MAX_RECENT_REPOS, SettingsStore};
+pub use tree_view::{FileTreeRow, build_file_tree_rows};
 
 /// Number of commits loaded per page to keep startup instantaneous on large repositories.
 pub const DEFAULT_COMMIT_PAGE_SIZE: usize = 500;
@@ -38,6 +41,13 @@ pub struct TabSession {
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
     pub has_more_commits: bool,
+    pub worktree_status: WorktreeStatus,
+    /// `(file_path, is_staged)` currently open in the center Inline Diff viewer.
+    pub selected_diff_target: Option<(PathBuf, bool)>,
+    pub selected_diff: Option<FileDiff>,
+    pub commit_summary: String,
+    pub commit_description: String,
+    pub commit_amend: bool,
     pub local_expanded: bool,
     pub remote_expanded: bool,
     pub tags_expanded: bool,
@@ -61,6 +71,12 @@ impl TabSession {
             commits: Vec::new(),
             graph_rows: Vec::new(),
             has_more_commits: false,
+            worktree_status: WorktreeStatus::default(),
+            selected_diff_target: None,
+            selected_diff: None,
+            commit_summary: String::new(),
+            commit_description: String::new(),
+            commit_amend: false,
             local_expanded: true,
             remote_expanded: true,
             tags_expanded: false,
@@ -69,7 +85,7 @@ impl TabSession {
         }
     }
 
-    /// Loads refs, remotes, and the first commit page from `reader`, resetting incremental layout.
+    /// Loads refs, remotes, working-tree status, and the first commit page from `reader`.
     pub fn load_initial(&mut self, reader: &dyn GitReadPort, page_size: usize) {
         self.graph_error = None;
         self.graph_layout = IncrementalGraphLayout::new();
@@ -100,7 +116,62 @@ impl TabSession {
             self.remotes = remotes;
         }
 
+        let _ = self.refresh_worktree(reader);
         let _ = self.append_commit_page(reader, page_size);
+    }
+
+    /// Refreshes working-tree unstaged/staged status and updates the currently open inline diff if any.
+    /// Returns `true` if `worktree_status` changed compared to the previous snapshot.
+    pub fn refresh_worktree(&mut self, reader: &dyn GitReadPort) -> bool {
+        let Ok(new_status) = reader.read_worktree_status(&self.tab.root_path) else {
+            return false;
+        };
+
+        let changed = new_status != self.worktree_status;
+        self.tab.wip_count = new_status.total_changes();
+        self.worktree_status = new_status;
+
+        // Keep inline diff synchronized if a file is currently open.
+        if let Some((path, staged)) = self.selected_diff_target.clone() {
+            let still_present = if staged {
+                self.worktree_status.staged.iter().any(|f| f.path == path)
+            } else {
+                self.worktree_status.unstaged.iter().any(|f| f.path == path)
+            };
+
+            if still_present {
+                if changed {
+                    self.selected_diff = reader
+                        .read_file_inline_diff(&self.tab.root_path, &path, staged)
+                        .ok();
+                }
+            } else {
+                self.selected_diff_target = None;
+                self.selected_diff = None;
+            }
+        }
+
+        changed
+    }
+
+    /// Opens an inline diff for a specific file in the Staging panel.
+    pub fn open_inline_diff(
+        &mut self,
+        reader: &dyn GitReadPort,
+        file_path: PathBuf,
+        staged: bool,
+    ) -> CoreResult<()> {
+        let diff = reader.read_file_inline_diff(&self.tab.root_path, &file_path, staged)?;
+        self.selected_diff_target = Some((file_path, staged));
+        self.selected_diff = Some(diff);
+        self.selected_commit_index = None;
+        Ok(())
+    }
+
+    /// Closes the inline diff viewer and returns to the commit DAG view.
+    pub fn clear_inline_diff(&mut self) {
+        self.selected_diff_target = None;
+        self.selected_diff = None;
     }
 
     /// Streams the next page of commits and extends `graph_layout` deterministically without jumps.
@@ -185,6 +256,16 @@ impl TabSession {
     #[must_use]
     pub fn max_lanes(&self) -> usize {
         self.graph_layout.max_lanes().max(1)
+    }
+
+    /// Current HEAD OID if resolved in refs.
+    #[must_use]
+    pub fn current_head_oid(&self) -> Option<CommitOid> {
+        self.refs
+            .iter()
+            .find(|r| r.is_head)
+            .map(|r| r.target.clone())
+            .or_else(|| self.commits.first().map(|c| c.oid.clone()))
     }
 }
 
@@ -273,7 +354,7 @@ impl WorkspaceManager {
     }
 
     /// Opens a local repository in a new tab (or focuses it if already open),
-    /// auditing `.git/config` and loading refs + the initial paginated commit graph via `gix`.
+    /// auditing `.git/config` and loading refs, status, and initial paginated commit graph.
     pub fn open_local_repository(&mut self, path: &Path) -> CoreResult<usize> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let repo_id = RepoId::from_path(&canonical);
@@ -299,12 +380,25 @@ impl WorkspaceManager {
         Ok(idx)
     }
 
-    /// Reloads refs and first commit page for the active repository tab.
+    /// Reloads refs, status, and first commit page for the active repository tab.
     pub fn refresh_active(&mut self) {
         if let Some(session) = self.active_tab_mut() {
             let reader = GixGitReader::new();
             session.load_initial(&reader, DEFAULT_COMMIT_PAGE_SIZE);
         }
+    }
+
+    /// Safe debounced poll for background worktree watcher: skips if `.git/index.lock` exists
+    /// to avoid racing with active Git operations, and returns `true` only when changes occurred.
+    pub fn poll_active_worktree_if_unlocked(&mut self) -> bool {
+        let Some(session) = self.active_tab_mut() else {
+            return false;
+        };
+        if session.tab.root_path.join(".git").join("index.lock").exists() {
+            return false;
+        }
+        let reader = GixGitReader::new();
+        session.refresh_worktree(&reader)
     }
 
     /// Loads the next commit page for the active tab (for large-scale repositories).
@@ -314,6 +408,104 @@ impl WorkspaceManager {
             session.append_commit_page(&reader, DEFAULT_COMMIT_PAGE_SIZE)
         } else {
             0
+        }
+    }
+
+    pub fn stage_file_active(&mut self, file_path: &Path) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().stage_file(&session.tab.root_path, file_path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        Ok(())
+    }
+
+    pub fn stage_all_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().stage_all(&session.tab.root_path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        Ok(())
+    }
+
+    pub fn unstage_file_active(&mut self, file_path: &Path) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().unstage_file(&session.tab.root_path, file_path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        Ok(())
+    }
+
+    pub fn unstage_all_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().unstage_all(&session.tab.root_path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        Ok(())
+    }
+
+    pub fn discard_file_active(&mut self, file_path: &Path) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().discard_file(&session.tab.root_path, file_path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        Ok(())
+    }
+
+    /// Creates a commit (or amends HEAD) from the active tab's composer, records an UndoEntry,
+    /// clears composer fields, and refreshes the graph & working tree.
+    pub fn commit_active(&mut self) -> CoreResult<CommitOid> {
+        let Some(session) = self.active_tab_mut() else {
+            return Err(nigito_core::CoreError::InvalidRepository(
+                "no active repository tab".to_string(),
+            ));
+        };
+
+        let before_head = session.current_head_oid();
+        let request = CommitRequest {
+            summary: session.commit_summary.clone(),
+            description: if session.commit_description.trim().is_empty() {
+                None
+            } else {
+                Some(session.commit_description.clone())
+            },
+            amend: session.commit_amend,
+        };
+
+        let new_oid = SanitizedGitStaging::new().create_commit(&session.tab.root_path, &request)?;
+        session.undo_ledger.record(UndoEntry {
+            description: request.summary.trim().to_string(),
+            kind: if request.amend {
+                UndoActionKind::AmendCommit
+            } else {
+                UndoActionKind::Commit
+            },
+            before_head,
+            after_head: Some(new_oid.clone()),
+        });
+
+        session.commit_summary.clear();
+        session.commit_description.clear();
+        session.commit_amend = false;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(new_oid)
+    }
+
+    pub fn select_diff_file_active(&mut self, path: PathBuf, staged: bool) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        session.open_inline_diff(&GixGitReader::new(), path, staged)
+    }
+
+    pub fn clear_diff_active(&mut self) {
+        if let Some(session) = self.active_tab_mut() {
+            session.clear_inline_diff();
         }
     }
 
@@ -388,7 +580,7 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 mod tests {
-    use nigito_core::{CommitPage, FileDiff, Signature, StashEntry, WorktreeStatus};
+    use nigito_core::{CommitPage, Signature, StashEntry};
 
     use super::*;
 

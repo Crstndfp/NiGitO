@@ -352,9 +352,11 @@ pub fn render_graph_viewport(
                                         div()
                                             .text_xs()
                                             .text_color(theme.text_secondary)
-                                            .child(format!(
-                                                "{wip_count} working tree changes (staging in Hito 3)"
-                                            )),
+                                            .child(if wip_count == 0 {
+                                                "Working tree clean".to_string()
+                                            } else {
+                                                format!("{wip_count} uncommitted file change(s)")
+                                            }),
                                     ),
                             ),
                     );
