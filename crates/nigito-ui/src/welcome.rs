@@ -7,7 +7,7 @@ use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
 /// Renders the Linear/Zed Welcome screen when no repository tabs are open,
-/// offering a native folder picker and clickable MRU recent repositories.
+/// offering Open Local, Clone Remote (SSH / HTTPS PAT), and clickable MRU recent repositories.
 pub fn render_welcome_view(
     shell: &NiGiToShell,
     theme: GpuiTheme,
@@ -72,7 +72,7 @@ pub fn render_welcome_view(
             div()
                 .flex()
                 .flex_col()
-                .w(px(520.0))
+                .w(px(540.0))
                 .p_6()
                 .gap_5()
                 .rounded_lg()
@@ -99,18 +99,44 @@ pub fn render_welcome_view(
                 )
                 .child(
                     div()
-                        .id("welcome-open-repo-btn")
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .bg(theme.accent_primary)
-                        .text_xs()
-                        .text_color(theme.accent_text_on_solid)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.prompt_open_repository(cx);
-                        }))
-                        .child("Open Local Repository..."),
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("welcome-open-repo-btn")
+                                .flex_1()
+                                .px_4()
+                                .py_2()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.prompt_open_repository(cx);
+                                }))
+                                .child("Open Local Repository..."),
+                        )
+                        .child(
+                            div()
+                                .id("welcome-clone-repo-btn")
+                                .flex_1()
+                                .px_4()
+                                .py_2()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_clone_modal(window, cx);
+                                }))
+                                .child("Clone Remote (SSH / HTTPS)..."),
+                        ),
                 )
                 .child(
                     div()

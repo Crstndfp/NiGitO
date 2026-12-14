@@ -3,11 +3,27 @@
 //! Security-by-design adapters for NiGiTo:
 //! - `.git/config` safety auditor against untrusted command execution keys.
 //! - Secret redaction helpers for logs & UI error messages.
-//! - OS Keyring PAT storage & ephemeral `GIT_ASKPASS` bridge (expanded in Hito 4).
+//! - OS Keyring PAT storage (`OsSecretStore` via FreeDesktop Secret Service / KWallet6 + `InMemorySecretStore`).
+//! - Ephemeral `0700` Unix-socket `GIT_ASKPASS` bridge (`EphemeralAskpassSession`) with 128-bit capability nonces.
+//! - SSH `known_hosts` guard & hostname sanitizer (`ssh_guard`).
+
+pub mod askpass;
+pub mod ssh_guard;
+pub mod vault;
 
 use std::path::Path;
 
 use nigito_core::{ConfigRiskLevel, CoreResult, RepoSecurityAuditor, SecurityFinding};
+
+pub use askpass::{
+    ENV_ASKPASS_NONCE, ENV_ASKPASS_SOCK, EphemeralAskpassSession, query_askpass_socket,
+    try_handle_askpass_invocation,
+};
+pub use ssh_guard::{
+    RemoteFailureKind, classify_remote_stderr, extract_ssh_host, is_safe_hostname,
+    trust_and_append_ssh_host_key,
+};
+pub use vault::{InMemorySecretStore, OsSecretStore, extract_https_host};
 
 /// Config keys that can execute arbitrary binaries when Git runs inside an untrusted repository.
 const DANGEROUS_CONFIG_KEYS: &[(&str, ConfigRiskLevel, &str)] = &[

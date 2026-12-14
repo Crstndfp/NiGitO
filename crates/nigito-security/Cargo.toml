@@ -6,3 +6,9 @@ license.workspace = true
 
 [dependencies]
 nigito-core.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+oo7.workspace = true
+smol.workspace = true

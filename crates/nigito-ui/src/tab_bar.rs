@@ -7,7 +7,7 @@ use nigito_core::ThemeMode;
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
-/// Renders the top multi-repository tab strip, `+` Open Repository button, and Light/Dark toggle.
+/// Renders the top multi-repository tab strip, `+ Open`, `+ Clone`, `PAT Vault`, and Light/Dark toggle.
 pub fn render_tab_bar(
     shell: &NiGiToShell,
     theme: GpuiTheme,
@@ -78,25 +78,43 @@ pub fn render_tab_bar(
         );
     }
 
-    // `+` button to open a local Git repository via native OS folder picker
-    tab_strip = tab_strip.child(
-        div()
-            .id("open-repo-tab-btn")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.bg_sidebar)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
-            .text_xs()
-            .text_color(theme.text_secondary)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.prompt_open_repository(cx);
-            }))
-            .child("+ Open"),
-    );
+    tab_strip = tab_strip
+        .child(
+            div()
+                .id("open-repo-tab-btn")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.bg_sidebar)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.prompt_open_repository(cx);
+                }))
+                .child("+ Open"),
+        )
+        .child(
+            div()
+                .id("clone-repo-tab-btn")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.bg_sidebar)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.open_clone_modal(window, cx);
+                }))
+                .child("+ Clone"),
+        );
 
     div()
         .flex()
@@ -125,20 +143,45 @@ pub fn render_tab_bar(
         )
         .child(
             div()
-                .id("theme-toggle-btn")
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .bg(theme.bg_elevated)
-                .border_1()
-                .border_color(theme.border_subtle)
-                .hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.toggle_theme(cx);
-                }))
-                .child(format!("Theme: {theme_label}")),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("pat-vault-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_pat_modal(None, window, cx);
+                        }))
+                        .child("PAT Vault"),
+                )
+                .child(
+                    div()
+                        .id("theme-toggle-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_theme(cx);
+                        }))
+                        .child(format!("Theme: {theme_label}")),
+                ),
         )
 }

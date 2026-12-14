@@ -10,7 +10,7 @@ use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
 /// Renders the left Refs navigation sidebar with live filter, collapsible
-/// `LOCAL`, `REMOTE`, and `TAGS` sections, and click-to-jump commit navigation.
+/// `LOCAL` (with quick checkout `↵`), `REMOTE`, `TAGS`, and `STASHES` (with `Pop` / `×`).
 pub fn render_refs_sidebar(
     shell: &NiGiToShell,
     session: &TabSession,
@@ -20,6 +20,7 @@ pub fn render_refs_sidebar(
     let local_total = session.count_refs(RefScope::Local);
     let remote_total = session.count_refs(RefScope::Remote);
     let tags_total = session.count_refs(RefScope::Tag);
+    let stashes_total = session.stashes.len();
 
     let local_refs = session.filtered_refs(RefScope::Local);
     let remote_refs = session.filtered_refs(RefScope::Remote);
@@ -83,6 +84,7 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in local_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let checkout_name = branch.name.clone();
                 let is_head = branch.is_head;
                 let label = if is_head {
                     format!("● {}", branch.name)
@@ -93,6 +95,10 @@ pub fn render_refs_sidebar(
                 local_block = local_block.child(
                     div()
                         .id(("local-ref", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .px_2()
                         .py_1()
                         .rounded_sm()
@@ -103,18 +109,40 @@ pub fn render_refs_sidebar(
                         })
                         .hover(move |s| s.bg(theme.bg_hover))
                         .text_xs()
-                        .text_color(if is_head {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
-                        .overflow_hidden()
-                        .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
-                        .child(label),
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(if is_head {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(label),
+                        )
+                        .when(!is_head, |el| {
+                            el.child(
+                                div()
+                                    .id(("checkout-local-ref", idx))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| {
+                                        s.bg(theme.bg_elevated).text_color(theme.text_primary)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.checkout_branch(&checkout_name, cx);
+                                    }))
+                                    .child("↵"),
+                            )
+                        }),
                 );
             }
         }
@@ -193,7 +221,7 @@ pub fn render_refs_sidebar(
     }
     sections = sections.child(remote_block);
 
-    // TAGS section (shown if repository has tags)
+    // TAGS section
     if tags_total > 0 {
         let mut tags_block = div().flex().flex_col().gap_0p5().child(
             div()
@@ -252,10 +280,114 @@ pub fn render_refs_sidebar(
         sections = sections.child(tags_block);
     }
 
+    // STASHES section
+    let mut stash_block = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("toggle-stashes-section")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.toggle_stashes_section(cx);
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} STASHES",
+                        if session.stashes_expanded { "▾" } else { "▸" }
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(stashes_total.to_string()),
+            ),
+    );
+
+    if session.stashes_expanded {
+        if session.stashes.is_empty() {
+            stash_block = stash_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No stashes"),
+            );
+        } else {
+            for (ui_idx, entry) in session.stashes.iter().enumerate() {
+                let stash_index = entry.index;
+                stash_block = stash_block.child(
+                    div()
+                        .id(("stash-row", ui_idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(theme.text_secondary)
+                                .child(format!("@{{{stash_index}}} {}", entry.message)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("stash-pop-btn", ui_idx))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme.bg_elevated)
+                                        .text_color(theme.git_added)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_stash_pop(stash_index, cx);
+                                        }))
+                                        .child("Pop"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("stash-drop-btn", ui_idx))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_color(theme.text_muted)
+                                        .hover(move |s| s.text_color(theme.git_deleted))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_stash_drop(stash_index, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+        }
+    }
+    sections = sections.child(stash_block);
+
     div()
         .flex()
         .flex_col()
-        .w(px(236.0))
+        .w(px(240.0))
         .h_full()
         .p_2p5()
         .gap_2p5()

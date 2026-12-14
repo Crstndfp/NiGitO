@@ -6,15 +6,24 @@
 
 pub mod command;
 pub mod diff;
+pub mod history;
 pub mod reader;
+pub mod remote;
 pub mod staging;
+pub mod stash;
 
 use std::path::Path;
 
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
 
+pub use history::{
+    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
+    validate_branch_name,
+};
 pub use reader::GixGitReader;
+pub use remote::SanitizedGitRemote;
 pub use staging::SanitizedGitStaging;
+pub use stash::SanitizedGitStash;
 
 /// Verifies that a directory contains a Git repository without invoking external shells.
 pub fn validate_local_git_repository(path: &Path) -> CoreResult<RepositoryTab> {

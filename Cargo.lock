@@ -3985,6 +3985,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "nigito"
 version = "0.1.0"
 dependencies = [
+ "nigito-security",
  "nigito-ui",
  "tracing",
  "tracing-subscriber",
@@ -4020,6 +4021,10 @@ name = "nigito-security"
 version = "0.1.0"
 dependencies = [
  "nigito-core",
+ "oo7",
+ "rand 0.9.5",
+ "smol",
+ "zeroize",
 ]
 
 [[package]]
@@ -4041,9 +4046,12 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "nigito-core",
+ "nigito-git",
  "nigito-graph",
+ "nigito-security",
  "nigito-session",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

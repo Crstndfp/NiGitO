@@ -3,6 +3,7 @@
 pub mod diff_view;
 pub mod graph_view;
 pub mod inspector;
+pub mod modals;
 pub mod refs_sidebar;
 pub mod shell;
 pub mod status_bar;

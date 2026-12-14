@@ -3,6 +3,11 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    // Sub-millisecond IPC entrypoint when Git invokes NiGiTo as GIT_ASKPASS.
+    if let Some(exit_code) = nigito_security::try_handle_askpass_invocation() {
+        std::process::exit(exit_code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

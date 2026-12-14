@@ -337,9 +337,8 @@ impl GitReadPort for GixGitReader {
         crate::diff::read_inline_diff(repo_path, file_path, staged)
     }
 
-    fn list_stashes(&self, _repo_path: &Path) -> CoreResult<Vec<StashEntry>> {
-        // Implemented in Hito 4 (Stash / Pop).
-        Ok(Vec::new())
+    fn list_stashes(&self, repo_path: &Path) -> CoreResult<Vec<StashEntry>> {
+        crate::stash::read_stash_entries(repo_path)
     }
 }
 

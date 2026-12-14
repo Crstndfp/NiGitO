@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
@@ -6,12 +8,18 @@ use gpui::{
     PathPromptOptions, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window, div,
 };
-use nigito_core::{CommitOid, FileListViewMode, RefScope, ThemeTokens};
+use nigito_core::{
+    CancellationToken, CommitOid, CoreError, FileListViewMode, GitRemotePort, PullStrategy,
+    PushMode, RefScope, RemoteProgress, ThemeTokens,
+};
+use nigito_security::trust_and_append_ssh_host_key;
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
+use zeroize::Zeroizing;
 
 use crate::diff_view::render_diff_viewport;
 use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
+use crate::modals::{ActiveModal, render_active_modal};
 use crate::refs_sidebar::render_refs_sidebar;
 use crate::status_bar::render_status_bar;
 use crate::tab_bar::render_tab_bar;
@@ -19,23 +27,28 @@ use crate::theme::GpuiTheme;
 use crate::toolbar::render_toolbar;
 use crate::welcome::render_welcome_view;
 
-/// Debounced background worktree poll interval (skips automatically if `.git/index.lock` exists).
 const WORKTREE_WATCH_INTERVAL: Duration = Duration::from_millis(1_500);
 
-/// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell:
-/// - Top Tab Bar (multi-repo tabs with close `×`, `+ Open` native folder picker, Light/Dark toggle)
-/// - Contextual Action Toolbar (Repo/Branch breadcrumb, Refresh, Undo/Redo, Fetch, Pull, Push, Branch, Stash/Pop)
-/// - Optional Security Audit & Error banners
-/// - 3-Pane Workspace (Left Refs | Center Virtualized GPU DAG or Inline Diff | Right Staging & Commit) or Welcome screen
-/// - Compact Bottom Status Bar
+/// Live state for a non-blocking remote operation (`Clone`, `Fetch`, `Pull`, `Push`).
+struct ActiveRemoteJob {
+    label: String,
+    progress: Arc<Mutex<String>>,
+    cancel: CancellationToken,
+}
+
+/// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell.
 pub struct NiGiToShell {
     workspace: WorkspaceManager,
     settings_store: JsonFileSettingsStore,
     status_error: Option<String>,
+    status_notice: Option<String>,
+    active_modal: Option<ActiveModal>,
+    remote_job: Option<ActiveRemoteJob>,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
     summary_focus: FocusHandle,
     description_focus: FocusHandle,
+    modal_focus: FocusHandle,
 }
 
 impl NiGiToShell {
@@ -45,13 +58,14 @@ impl NiGiToShell {
         settings_store: JsonFileSettingsStore,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Lightweight debounced watcher loop that refreshes // WIP only when disk status changes.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WORKTREE_WATCH_INTERVAL).await;
                 let keep_running = this
                     .update(cx, |shell, cx| {
-                        if shell.workspace.poll_active_worktree_if_unlocked() {
+                        if !shell.is_remote_busy()
+                            && shell.workspace.poll_active_worktree_if_unlocked()
+                        {
                             cx.notify();
                         }
                     })
@@ -67,16 +81,25 @@ impl NiGiToShell {
             workspace,
             settings_store,
             status_error: None,
+            status_notice: None,
+            active_modal: None,
+            remote_job: None,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
             summary_focus: cx.focus_handle(),
             description_focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
         }
     }
 
     #[must_use]
     pub fn workspace(&self) -> &WorkspaceManager {
         &self.workspace
+    }
+
+    #[must_use]
+    pub fn is_remote_busy(&self) -> bool {
+        self.remote_job.is_some()
     }
 
     #[must_use]
@@ -99,10 +122,22 @@ impl NiGiToShell {
         self.description_focus.clone()
     }
 
+    #[must_use]
+    pub fn modal_focus_handle(&self) -> FocusHandle {
+        self.modal_focus.clone()
+    }
+
     fn persist_settings(&self) {
         if let Err(err) = self.settings_store.save(&self.workspace.to_settings()) {
             tracing::warn!(error = %err, "failed to persist workspace settings");
         }
+    }
+
+    fn read_clipboard_line(cx: &mut Context<Self>) -> Option<String> {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|t| t.trim_matches(['\r', '\n']).to_string())
+            .filter(|t| !t.is_empty())
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -114,6 +149,7 @@ impl NiGiToShell {
     pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.workspace.select_tab(idx);
         self.status_error = None;
+        self.status_notice = None;
         self.graph_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
         self.persist_settings();
@@ -193,6 +229,13 @@ impl NiGiToShell {
         }
     }
 
+    pub fn toggle_stashes_section(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.stashes_expanded = !session.stashes_expanded;
+            cx.notify();
+        }
+    }
+
     pub fn focus_refs_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focus.focus(window, cx);
     }
@@ -205,6 +248,15 @@ impl NiGiToShell {
     }
 
     pub fn handle_refs_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
+            if let Some(clip) = Self::read_clipboard_line(cx)
+                && let Some(session) = self.workspace.active_tab_mut()
+            {
+                session.refs_filter.push_str(&clip);
+                cx.notify();
+            }
+            return;
+        }
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
@@ -225,7 +277,7 @@ impl NiGiToShell {
         }
     }
 
-    // --- Staging, Diff & Commit Composer handlers (Hito 3) ---
+    // --- Staging, Diff & Commit Composer handlers ---
 
     pub fn set_file_view_mode(&mut self, mode: FileListViewMode, cx: &mut Context<Self>) {
         if let Some(session) = self.workspace.active_tab_mut() {
@@ -309,6 +361,15 @@ impl NiGiToShell {
     }
 
     pub fn handle_commit_summary_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
+            if let Some(clip) = Self::read_clipboard_line(cx)
+                && let Some(session) = self.workspace.active_tab_mut()
+            {
+                session.commit_summary.push_str(&clip);
+                cx.notify();
+            }
+            return;
+        }
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
@@ -332,6 +393,15 @@ impl NiGiToShell {
     }
 
     pub fn handle_commit_description_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
+            if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text())
+                && let Some(session) = self.workspace.active_tab_mut()
+            {
+                session.commit_description.push_str(&clip);
+                cx.notify();
+            }
+            return;
+        }
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
@@ -358,8 +428,9 @@ impl NiGiToShell {
 
     pub fn submit_commit(&mut self, cx: &mut Context<Self>) {
         match self.workspace.commit_active() {
-            Ok(_) => {
+            Ok(oid) => {
                 self.status_error = None;
+                self.status_notice = Some(format!("Committed {}", oid.short()));
                 self.graph_scroll_handle
                     .scroll_to_item(0, ScrollStrategy::Top);
             }
@@ -370,8 +441,694 @@ impl NiGiToShell {
         cx.notify();
     }
 
-    /// Launches the native OS directory picker (`xdg-desktop-portal` on CachyOS KDE)
-    /// and opens the selected Git repository in a new tab.
+    // --- Hito 4: Undo/Redo, Stash/Pop, Branch, Modals & Async Remotes ---
+
+    pub fn trigger_undo(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.undo_active() {
+            Ok(desc) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Undid: {desc}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_redo(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.redo_active() {
+            Ok(desc) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Redid: {desc}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_stash_push(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.stash_push_active(None) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some("Saved working tree to stash@{0}".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
+        match self.workspace.stash_pop_active(index) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Popped stash@{{{index}}}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
+        match self.workspace.stash_drop_active(index) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Dropped stash@{{{index}}}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn checkout_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.checkout_branch_active(name) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Switched to branch '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn open_clone_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_base = std::env::var("HOME")
+            .map(|h| format!("{h}/Sources/repos/"))
+            .unwrap_or_default();
+        self.active_modal = Some(ActiveModal::Clone {
+            url: String::new(),
+            destination: default_base,
+            active_field: 0,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_create_branch_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_modal = Some(ActiveModal::CreateBranch {
+            name: "feature/".to_string(),
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_remotes_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_modal = Some(ActiveModal::Remotes {
+            new_name: "origin".to_string(),
+            new_url: String::new(),
+            active_field: 1,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_pat_modal(
+        &mut self,
+        prefill_host: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inferred_host = prefill_host.unwrap_or_else(|| {
+            self.workspace
+                .active_tab()
+                .and_then(|s| s.remotes.first())
+                .and_then(|r| nigito_security::extract_https_host(&r.fetch_url))
+                .unwrap_or_else(|| "github.com".to_string())
+        });
+        self.active_modal = Some(ActiveModal::PatCredentials {
+            host: inferred_host,
+            username: "x-access-token".to_string(),
+            token: Zeroizing::new(String::new()),
+            active_field: 2,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_modal = None;
+        cx.notify();
+    }
+
+    pub fn select_modal_field(
+        &mut self,
+        field_idx: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.active_modal.as_mut() {
+            match modal {
+                ActiveModal::Clone { active_field, .. }
+                | ActiveModal::Remotes { active_field, .. }
+                | ActiveModal::PatCredentials { active_field, .. } => {
+                    *active_field = field_idx;
+                }
+                _ => {}
+            }
+        }
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn paste_into_modal_field(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = Self::read_clipboard_line(cx) else {
+            return;
+        };
+        self.append_text_to_active_modal(&clip);
+        cx.notify();
+    }
+
+    fn append_text_to_active_modal(&mut self, text: &str) {
+        let Some(modal) = self.active_modal.as_mut() else {
+            return;
+        };
+        match modal {
+            ActiveModal::Clone {
+                url,
+                destination,
+                active_field,
+            } => {
+                if *active_field == 0 {
+                    url.push_str(text);
+                } else {
+                    destination.push_str(text);
+                }
+            }
+            ActiveModal::CreateBranch { name } => name.push_str(text),
+            ActiveModal::Remotes {
+                new_name,
+                new_url,
+                active_field,
+            } => {
+                if *active_field == 0 {
+                    new_name.push_str(text);
+                } else {
+                    new_url.push_str(text);
+                }
+            }
+            ActiveModal::PatCredentials {
+                host,
+                username,
+                token,
+                active_field,
+            } => match *active_field {
+                0 => host.push_str(text),
+                1 => username.push_str(text),
+                _ => token.push_str(text),
+            },
+            ActiveModal::SshHostKeyPrompt { .. } => {}
+        }
+    }
+
+    pub fn handle_modal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close_modal(cx);
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "v" {
+            self.paste_into_modal_field(cx);
+            return;
+        }
+        if key == "tab" {
+            if let Some(modal) = self.active_modal.as_mut() {
+                match modal {
+                    ActiveModal::Clone { active_field, .. }
+                    | ActiveModal::Remotes { active_field, .. } => {
+                        *active_field = (*active_field + 1) % 2;
+                    }
+                    ActiveModal::PatCredentials { active_field, .. } => {
+                        *active_field = (*active_field + 1) % 3;
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if key == "backspace" {
+            if let Some(modal) = self.active_modal.as_mut() {
+                match modal {
+                    ActiveModal::Clone {
+                        url,
+                        destination,
+                        active_field,
+                    } => {
+                        if *active_field == 0 {
+                            url.pop();
+                        } else {
+                            destination.pop();
+                        }
+                    }
+                    ActiveModal::CreateBranch { name } => {
+                        name.pop();
+                    }
+                    ActiveModal::Remotes {
+                        new_name,
+                        new_url,
+                        active_field,
+                    } => {
+                        if *active_field == 0 {
+                            new_name.pop();
+                        } else {
+                            new_url.pop();
+                        }
+                    }
+                    ActiveModal::PatCredentials {
+                        host,
+                        username,
+                        token,
+                        active_field,
+                    } => match *active_field {
+                        0 => {
+                            host.pop();
+                        }
+                        1 => {
+                            username.pop();
+                        }
+                        _ => {
+                            token.pop();
+                        }
+                    },
+                    ActiveModal::SshHostKeyPrompt { .. } => {}
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if key == "enter" {
+            match self.active_modal {
+                Some(ActiveModal::Clone { .. }) => self.submit_clone_modal(cx),
+                Some(ActiveModal::CreateBranch { .. }) => self.submit_create_branch_modal(cx),
+                Some(ActiveModal::Remotes { .. }) => self.submit_add_remote(cx),
+                Some(ActiveModal::PatCredentials { .. }) => self.submit_pat_modal(cx),
+                _ => {}
+            }
+            return;
+        }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            self.append_text_to_active_modal(text);
+            cx.notify();
+        }
+    }
+
+    pub fn prompt_clone_destination(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Parent Folder for Clone".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(ActiveModal::Clone {
+                    url, destination, ..
+                }) = shell.active_modal.as_mut()
+                {
+                    let repo_slug = url
+                        .trim_end_matches('/')
+                        .trim_end_matches(".git")
+                        .rsplit(['/', ':'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("cloned-repo");
+                    *destination = folder.join(repo_slug).display().to_string();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_create_branch_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::CreateBranch { name }) = self.active_modal.clone() else {
+            return;
+        };
+        match self.workspace.create_branch_active(&name) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!("Created & checked out '{}'", name.trim()));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn submit_add_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::Remotes {
+            new_name, new_url, ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        match self.workspace.add_remote_active(&new_name, &new_url) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Added remote '{}'", new_name.trim()));
+                if let Some(ActiveModal::Remotes { new_url: u, .. }) = self.active_modal.as_mut() {
+                    u.clear();
+                }
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_remote(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.remove_remote_active(name) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Removed remote '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn set_pull_strategy(&mut self, strategy: PullStrategy, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.pull_strategy = strategy;
+            cx.notify();
+        }
+    }
+
+    pub fn set_push_mode(&mut self, mode: PushMode, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.push_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn submit_pat_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::PatCredentials {
+            host,
+            username,
+            token,
+            ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        match self
+            .workspace
+            .store_https_pat(&host, &username, token.as_str())
+        {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!("Saved HTTPS PAT for '{}' in OS Keyring", host.trim()));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_pat_from_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::PatCredentials { host, username, .. }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        match self.workspace.delete_https_pat(&host, &username) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!("Deleted stored PAT for '{}'", host.trim()));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trust_ssh_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        match trust_and_append_ssh_host_key(host) {
+            Ok(_) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Added '{host}' to ~/.ssh/known_hosts — retry your remote action"
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_remote_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref job) = self.remote_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_clone_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::Clone {
+            url, destination, ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        let dest_path = PathBuf::from(destination.trim());
+        let url_trimmed = url.trim().to_string();
+        if url_trimmed.is_empty() || destination.trim().is_empty() {
+            self.status_error = Some("Clone URL and destination folder are required".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.active_modal = None;
+        let adapter = self.workspace.remote_adapter();
+        let dest_for_open = dest_path.clone();
+
+        self.spawn_remote_job(
+            format!("Cloning {url_trimmed}"),
+            false,
+            move |cancel, progress_cb| {
+                adapter
+                    .clone_repo(&url_trimmed, &dest_path, cancel, Some(progress_cb))
+                    .map(|_| Some(dest_for_open))
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let repo_path = session.tab.root_path.clone();
+        let remote_opt = session.primary_remote_name();
+        let adapter = self.workspace.remote_adapter();
+        let label = match &remote_opt {
+            Some(r) => format!("Fetching {r}"),
+            None => "Fetching all remotes".to_string(),
+        };
+
+        self.spawn_remote_job(
+            label,
+            false,
+            move |cancel, progress_cb| {
+                adapter
+                    .fetch(
+                        &repo_path,
+                        remote_opt.as_deref(),
+                        true,
+                        cancel,
+                        Some(progress_cb),
+                    )
+                    .map(|()| None)
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let Some(remote_name) = session.primary_remote_name() else {
+            self.status_error =
+                Some("No remote configured — click Remotes to add 'origin'".to_string());
+            cx.notify();
+            return;
+        };
+        let repo_path = session.tab.root_path.clone();
+        let branch = session.tab.active_branch.clone();
+        let strategy = session.pull_strategy;
+        let adapter = self.workspace.remote_adapter();
+
+        self.spawn_remote_job(
+            format!("Pulling {remote_name}/{branch}"),
+            false,
+            move |cancel, progress_cb| {
+                adapter
+                    .pull(
+                        &repo_path,
+                        &remote_name,
+                        &branch,
+                        strategy,
+                        cancel,
+                        Some(progress_cb),
+                    )
+                    .map(|()| None)
+            },
+            cx,
+        );
+    }
+
+    pub fn trigger_push(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let Some(remote_name) = session.primary_remote_name() else {
+            self.status_error =
+                Some("No remote configured — click Remotes to add 'origin'".to_string());
+            cx.notify();
+            return;
+        };
+        let repo_path = session.tab.root_path.clone();
+        let branch = session.tab.active_branch.clone();
+        let mode = session.push_mode;
+        let adapter = self.workspace.remote_adapter();
+
+        self.spawn_remote_job(
+            format!("Pushing {remote_name}/{branch}"),
+            true,
+            move |cancel, progress_cb| {
+                adapter
+                    .push(
+                        &repo_path,
+                        &remote_name,
+                        &branch,
+                        mode,
+                        cancel,
+                        Some(progress_cb),
+                    )
+                    .map(|()| None)
+            },
+            cx,
+        );
+    }
+
+    fn spawn_remote_job<F>(&mut self, label: String, is_push: bool, work: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(
+                CancellationToken,
+                Arc<dyn Fn(RemoteProgress) + Send + Sync>,
+            ) -> Result<Option<PathBuf>, CoreError>
+            + Send
+            + 'static,
+    {
+        if self.remote_job.is_some() {
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new("Connecting to remote...".to_string()));
+        self.status_error = None;
+        self.status_notice = None;
+        self.remote_job = Some(ActiveRemoteJob {
+            label: label.clone(),
+            progress: Arc::clone(&progress),
+            cancel: Arc::clone(&cancel),
+        });
+        cx.notify();
+
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let bg_task = cx.background_executor().spawn(async move {
+            let cb: Arc<dyn Fn(RemoteProgress) + Send + Sync> = Arc::new(move |p: RemoteProgress| {
+                if let Ok(mut guard) = worker_progress.lock() {
+                    *guard = p.phase;
+                }
+            });
+            work(worker_cancel, cb)
+        });
+
+        // UI progress refresher while background Git operation runs.
+        let ticker_cancel = Arc::clone(&cancel);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if ticker_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let still_running = this
+                    .update(cx, |shell, cx| {
+                        if shell.remote_job.is_some() {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !still_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.remote_job = None;
+                match outcome {
+                    Ok(Some(cloned_path)) => {
+                        shell.open_repository_path(cloned_path, cx);
+                        shell.status_notice = Some(format!("{label} completed"));
+                    }
+                    Ok(None) => {
+                        if is_push {
+                            shell
+                                .workspace
+                                .record_remote_push_barrier_active(label.clone());
+                        }
+                        shell.workspace.refresh_active();
+                        shell.status_notice = Some(format!("{label} completed"));
+                    }
+                    Err(CoreError::AuthenticationRequired { host }) => {
+                        shell.status_error = Some(format!(
+                            "Authentication required for '{host}' — save an HTTPS PAT or verify ssh-agent"
+                        ));
+                        shell.active_modal = Some(ActiveModal::PatCredentials {
+                            host,
+                            username: "x-access-token".to_string(),
+                            token: Zeroizing::new(String::new()),
+                            active_field: 2,
+                        });
+                    }
+                    Err(CoreError::HostKeyVerificationRequired { host, fingerprint }) => {
+                        shell.active_modal = Some(ActiveModal::SshHostKeyPrompt {
+                            host,
+                            detail: fingerprint,
+                        });
+                    }
+                    Err(CoreError::Cancelled) => {
+                        shell.status_notice = Some(format!("{label} cancelled"));
+                    }
+                    Err(err) => {
+                        shell.status_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn prompt_open_repository(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -403,6 +1160,92 @@ impl NiGiToShell {
     fn resolved_theme(&self) -> GpuiTheme {
         let tokens = ThemeTokens::resolve(self.workspace.theme_mode(), true);
         GpuiTheme::from(tokens)
+    }
+
+    fn render_remote_progress_banner(
+        &self,
+        theme: GpuiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let job = self.remote_job.as_ref()?;
+        let phase = job
+            .progress
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Working...".to_string());
+
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .bg(theme.accent_soft)
+                .border_b_1()
+                .border_color(theme.accent_primary)
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(div().text_color(theme.text_primary).child(job.label.clone()))
+                        .child(div().text_color(theme.text_secondary).child(phase)),
+                )
+                .child(
+                    div()
+                        .id("cancel-remote-job-btn")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.bg_elevated)
+                        .text_color(theme.git_deleted)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.cancel_remote_job(cx);
+                        }))
+                        .child("Cancel"),
+                ),
+        )
+    }
+
+    fn render_notice_banner(
+        &self,
+        theme: GpuiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let msg = self.status_notice.clone()?;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .bg(theme.bg_elevated)
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .text_xs()
+                .child(div().text_color(theme.git_added).child(msg))
+                .child(
+                    div()
+                        .id("dismiss-notice-btn")
+                        .px_2()
+                        .text_color(theme.text_muted)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.status_notice = None;
+                            cx.notify();
+                        }))
+                        .child("×"),
+                ),
+        )
     }
 
     fn render_error_banner(
@@ -492,13 +1335,22 @@ impl Render for NiGiToShell {
             .bg(theme.bg_canvas)
             .text_color(theme.text_primary)
             .child(render_tab_bar(self, theme, cx))
-            .child(render_toolbar(self.workspace.active_tab(), theme, cx));
+            .child(render_toolbar(self, self.workspace.active_tab(), theme, cx));
 
-        if let Some(banner) = self.render_error_banner(theme, cx) {
-            root = root.child(banner);
+        if let Some(progress_banner) = self.render_remote_progress_banner(theme, cx) {
+            root = root.child(progress_banner);
+        }
+        if let Some(error_banner) = self.render_error_banner(theme, cx) {
+            root = root.child(error_banner);
+        }
+        if let Some(notice_banner) = self.render_notice_banner(theme, cx) {
+            root = root.child(notice_banner);
         }
         if let Some(security_banner) = self.render_security_banner(theme) {
             root = root.child(security_banner);
+        }
+        if let Some(modal) = self.active_modal.clone() {
+            root = root.child(render_active_modal(self, &modal, theme, cx));
         }
 
         if let Some(session) = self.workspace.active_tab() {

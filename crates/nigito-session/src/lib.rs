@@ -1,23 +1,29 @@
 #![forbid(unsafe_code)]
 
 //! Multi-tab repository session lifecycle, workspace persistence,
-//! paginated commit graph caching, staging/diff state, and per-tab Undo/Redo orchestration.
+//! paginated commit graph caching, staging/diff state, remotes, stashes, and Undo/Redo orchestration.
 
 pub mod settings;
 pub mod tree_view;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nigito_core::{
     BranchRef, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult, FileDiff,
-    FileListViewMode, GitReadPort, GitStagingPort, RefScope, RemoteInfo, RepoId,
-    RepoSecurityAuditor, RepositoryTab, SecurityFinding, ThemeMode, UndoActionKind, UndoEntry,
-    UndoLedger, WorktreeStatus,
+    FileListViewMode, GitReadPort, GitRemotePort, GitStagingPort, GitStashPort, PullStrategy,
+    PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab,
+    SecretStore, SecurityFinding, StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger,
+    WorktreeStatus,
 };
-use nigito_git::{GixGitReader, SanitizedGitStaging, validate_local_git_repository};
+use nigito_git::{
+    GixGitReader, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash, checkout_branch,
+    create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
+    validate_local_git_repository,
+};
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
-use nigito_security::LocalConfigSecurityAuditor;
+use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore};
 
 pub use settings::{AppSettings, JsonFileSettingsStore, MAX_RECENT_REPOS, SettingsStore};
 pub use tree_view::{FileTreeRow, build_file_tree_rows};
@@ -37,6 +43,7 @@ pub struct TabSession {
     pub selected_commit_index: Option<usize>,
     pub refs: Vec<BranchRef>,
     pub remotes: Vec<RemoteInfo>,
+    pub stashes: Vec<StashEntry>,
     pub refs_by_commit: HashMap<CommitOid, Vec<BranchRef>>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
@@ -48,9 +55,12 @@ pub struct TabSession {
     pub commit_summary: String,
     pub commit_description: String,
     pub commit_amend: bool,
+    pub pull_strategy: PullStrategy,
+    pub push_mode: PushMode,
     pub local_expanded: bool,
     pub remote_expanded: bool,
     pub tags_expanded: bool,
+    pub stashes_expanded: bool,
     pub refs_filter: String,
     pub graph_error: Option<String>,
 }
@@ -67,6 +77,7 @@ impl TabSession {
             selected_commit_index: None,
             refs: Vec::new(),
             remotes: Vec::new(),
+            stashes: Vec::new(),
             refs_by_commit: HashMap::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
@@ -77,15 +88,18 @@ impl TabSession {
             commit_summary: String::new(),
             commit_description: String::new(),
             commit_amend: false,
+            pull_strategy: PullStrategy::Rebase,
+            push_mode: PushMode::SetUpstream,
             local_expanded: true,
             remote_expanded: true,
             tags_expanded: false,
+            stashes_expanded: true,
             refs_filter: String::new(),
             graph_error: None,
         }
     }
 
-    /// Loads refs, remotes, working-tree status, and the first commit page from `reader`.
+    /// Loads refs, remotes, stashes, working-tree status, and the first commit page from `reader`.
     pub fn load_initial(&mut self, reader: &dyn GitReadPort, page_size: usize) {
         self.graph_error = None;
         self.graph_layout = IncrementalGraphLayout::new();
@@ -116,12 +130,15 @@ impl TabSession {
             self.remotes = remotes;
         }
 
+        if let Ok(stashes) = reader.list_stashes(&self.tab.root_path) {
+            self.stashes = stashes;
+        }
+
         let _ = self.refresh_worktree(reader);
         let _ = self.append_commit_page(reader, page_size);
     }
 
     /// Refreshes working-tree unstaged/staged status and updates the currently open inline diff if any.
-    /// Returns `true` if `worktree_status` changed compared to the previous snapshot.
     pub fn refresh_worktree(&mut self, reader: &dyn GitReadPort) -> bool {
         let Ok(new_status) = reader.read_worktree_status(&self.tab.root_path) else {
             return false;
@@ -131,7 +148,6 @@ impl TabSession {
         self.tab.wip_count = new_status.total_changes();
         self.worktree_status = new_status;
 
-        // Keep inline diff synchronized if a file is currently open.
         if let Some((path, staged)) = self.selected_diff_target.clone() {
             let still_present = if staged {
                 self.worktree_status.staged.iter().any(|f| f.path == path)
@@ -154,7 +170,6 @@ impl TabSession {
         changed
     }
 
-    /// Opens an inline diff for a specific file in the Staging panel.
     pub fn open_inline_diff(
         &mut self,
         reader: &dyn GitReadPort,
@@ -168,7 +183,6 @@ impl TabSession {
         Ok(())
     }
 
-    /// Closes the inline diff viewer and returns to the commit DAG view.
     pub fn clear_inline_diff(&mut self) {
         self.selected_diff_target = None;
         self.selected_diff = None;
@@ -198,7 +212,6 @@ impl TabSession {
         }
     }
 
-    /// Filters refs by scope (`Local` / `Remote` / `Tag`) and current sidebar query.
     #[must_use]
     pub fn filtered_refs(&self, scope: RefScope) -> Vec<&BranchRef> {
         let query = self.refs_filter.trim().to_ascii_lowercase();
@@ -209,19 +222,16 @@ impl TabSession {
             .collect()
     }
 
-    /// Counts total refs of a given scope (unfiltered).
     #[must_use]
     pub fn count_refs(&self, scope: RefScope) -> usize {
         self.refs.iter().filter(|r| r.scope == scope).count()
     }
 
-    /// Locates a commit's row index in the currently loaded pages (for sidebar jump-to-ref).
     #[must_use]
     pub fn find_commit_index(&self, target: &CommitOid) -> Option<usize> {
         self.commits.iter().position(|c| &c.oid == target)
     }
 
-    /// Returns the lane index of the checked-out `HEAD` commit so `// WIP` connects cleanly to it.
     #[must_use]
     pub fn head_lane(&self) -> usize {
         if let Some(head_ref) = self.refs.iter().find(|r| r.is_head)
@@ -233,7 +243,6 @@ impl TabSession {
         self.graph_rows.first().map(|r| r.lane).unwrap_or(0)
     }
 
-    /// Returns the color index of the checked-out `HEAD` commit for the `// WIP` dashed connector.
     #[must_use]
     pub fn head_color_index(&self) -> usize {
         if let Some(head_ref) = self.refs.iter().find(|r| r.is_head)
@@ -245,20 +254,17 @@ impl TabSession {
         self.graph_rows.first().map(|r| r.color_index).unwrap_or(0)
     }
 
-    /// Returns the currently selected commit summary, or `None` when `// WIP` is selected.
     #[must_use]
     pub fn selected_commit(&self) -> Option<&CommitSummary> {
         self.selected_commit_index
             .and_then(|idx| self.commits.get(idx))
     }
 
-    /// Maximum lane width observed across loaded rows (clamped to at least 1).
     #[must_use]
     pub fn max_lanes(&self) -> usize {
         self.graph_layout.max_lanes().max(1)
     }
 
-    /// Current HEAD OID if resolved in refs.
     #[must_use]
     pub fn current_head_oid(&self) -> Option<CommitOid> {
         self.refs
@@ -267,15 +273,26 @@ impl TabSession {
             .map(|r| r.target.clone())
             .or_else(|| self.commits.first().map(|c| c.oid.clone()))
     }
+
+    /// Default remote name (`origin` if configured, otherwise first available remote).
+    #[must_use]
+    pub fn primary_remote_name(&self) -> Option<String> {
+        if self.remotes.iter().any(|r| r.name == "origin") {
+            Some("origin".to_string())
+        } else {
+            self.remotes.first().map(|r| r.name.clone())
+        }
+    }
 }
 
-/// Manages open repository tabs, MRU recent repositories, and global workspace preferences.
+/// Manages open repository tabs, OS secret vault, MRU recent repositories, and workspace preferences.
 #[derive(Debug)]
 pub struct WorkspaceManager {
     tabs: Vec<TabSession>,
     active_index: Option<usize>,
     recent_repos: Vec<PathBuf>,
     theme_mode: ThemeMode,
+    secret_store: Arc<OsSecretStore>,
 }
 
 impl Default for WorkspaceManager {
@@ -292,7 +309,32 @@ impl WorkspaceManager {
             active_index: None,
             recent_repos: Vec::new(),
             theme_mode: ThemeMode::Dark,
+            secret_store: Arc::new(OsSecretStore::new()),
         }
+    }
+
+    #[must_use]
+    pub fn remote_adapter(&self) -> SanitizedGitRemote {
+        SanitizedGitRemote::new(Arc::clone(&self.secret_store))
+    }
+
+    #[must_use]
+    pub fn secret_store(&self) -> &Arc<OsSecretStore> {
+        &self.secret_store
+    }
+
+    pub fn store_https_pat(&self, host: &str, username: &str, token: &str) -> CoreResult<()> {
+        let secret = RedactedSecret::new(token.trim());
+        if secret.is_empty() {
+            return Err(nigito_core::CoreError::SecretStore(
+                "Personal Access Token cannot be empty".to_string(),
+            ));
+        }
+        self.secret_store.store_pat(host, username, &secret)
+    }
+
+    pub fn delete_https_pat(&self, host: &str, username: &str) -> CoreResult<()> {
+        self.secret_store.delete_pat(host, username)
     }
 
     #[must_use]
@@ -312,8 +354,6 @@ impl WorkspaceManager {
         self.theme_mode
     }
 
-    /// Restores theme, open repository tabs, active focus, and recent list from persisted settings.
-    /// Repositories that no longer exist on disk are skipped without failing startup.
     pub fn restore_from_settings(&mut self, settings: &AppSettings) {
         self.theme_mode = settings.theme_mode;
         self.recent_repos = settings
@@ -338,7 +378,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Snapshots current workspace state for atomic XDG settings persistence.
     #[must_use]
     pub fn to_settings(&self) -> AppSettings {
         AppSettings {
@@ -353,8 +392,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Opens a local repository in a new tab (or focuses it if already open),
-    /// auditing `.git/config` and loading refs, status, and initial paginated commit graph.
     pub fn open_local_repository(&mut self, path: &Path) -> CoreResult<usize> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let repo_id = RepoId::from_path(&canonical);
@@ -380,7 +417,6 @@ impl WorkspaceManager {
         Ok(idx)
     }
 
-    /// Reloads refs, status, and first commit page for the active repository tab.
     pub fn refresh_active(&mut self) {
         if let Some(session) = self.active_tab_mut() {
             let reader = GixGitReader::new();
@@ -388,8 +424,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Safe debounced poll for background worktree watcher: skips if `.git/index.lock` exists
-    /// to avoid racing with active Git operations, and returns `true` only when changes occurred.
     pub fn poll_active_worktree_if_unlocked(&mut self) -> bool {
         let Some(session) = self.active_tab_mut() else {
             return false;
@@ -401,7 +435,6 @@ impl WorkspaceManager {
         session.refresh_worktree(&reader)
     }
 
-    /// Loads the next commit page for the active tab (for large-scale repositories).
     pub fn load_more_commits_active(&mut self) -> usize {
         if let Some(session) = self.active_tab_mut() {
             let reader = GixGitReader::new();
@@ -456,8 +489,6 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// Creates a commit (or amends HEAD) from the active tab's composer, records an UndoEntry,
-    /// clears composer fields, and refreshes the graph & working tree.
     pub fn commit_active(&mut self) -> CoreResult<CommitOid> {
         let Some(session) = self.active_tab_mut() else {
             return Err(nigito_core::CoreError::InvalidRepository(
@@ -496,6 +527,163 @@ impl WorkspaceManager {
         Ok(new_oid)
     }
 
+    // --- Hito 4: Stash / Pop, Branch, Remotes & Reflog Undo / Redo ---
+
+    pub fn stash_push_active(&mut self, message: Option<&str>) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let label = message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("NiGiTo WIP stash")
+            .to_string();
+        let head = session.current_head_oid();
+        SanitizedGitStash::new().stash_push(&session.tab.root_path, Some(&label), true)?;
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Stash: {label}"),
+            kind: UndoActionKind::StashPush {
+                stash_message: label,
+            },
+            before_head: head.clone(),
+            after_head: head,
+        });
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn stash_pop_active(&mut self, index: usize) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let msg = session
+            .stashes
+            .iter()
+            .find(|s| s.index == index)
+            .map(|s| s.message.clone())
+            .unwrap_or_else(|| "popped stash".to_string());
+        let head = session.current_head_oid();
+        SanitizedGitStash::new().stash_pop(&session.tab.root_path, index)?;
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Pop stash@{{{index}}}"),
+            kind: UndoActionKind::StashPop { stash_message: msg },
+            before_head: head.clone(),
+            after_head: head,
+        });
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn stash_drop_active(&mut self, index: usize) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitStash::new().stash_drop(&session.tab.root_path, index)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn create_branch_active(&mut self, branch_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let prev_branch = session.tab.active_branch.clone();
+        let head = session.current_head_oid();
+        create_and_checkout_branch(&session.tab.root_path, branch_name)?;
+        let clean_name = branch_name.trim().to_string();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Create & checkout {clean_name}"),
+            kind: UndoActionKind::CheckoutBranch {
+                from_branch: prev_branch,
+                to_branch: clean_name,
+            },
+            before_head: head.clone(),
+            after_head: head,
+        });
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn checkout_branch_active(&mut self, branch_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let prev_branch = session.tab.active_branch.clone();
+        if prev_branch == branch_name.trim() {
+            return Ok(());
+        }
+        let before_head = session.current_head_oid();
+        checkout_branch(&session.tab.root_path, branch_name)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Checkout {}", branch_name.trim()),
+            kind: UndoActionKind::CheckoutBranch {
+                from_branch: prev_branch,
+                to_branch: branch_name.trim().to_string(),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn add_remote_active(&mut self, name: &str, url: &str) -> CoreResult<()> {
+        let adapter = self.remote_adapter();
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        adapter.add_remote(&session.tab.root_path, name, url)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn remove_remote_active(&mut self, name: &str) -> CoreResult<()> {
+        let adapter = self.remote_adapter();
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        adapter.remove_remote(&session.tab.root_path, name)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn record_remote_push_barrier_active(&mut self, operation: impl Into<String>) {
+        if let Some(session) = self.active_tab_mut() {
+            let head = session.current_head_oid();
+            session.undo_ledger.record_remote_barrier(operation, head);
+        }
+    }
+
+    pub fn undo_active(&mut self) -> CoreResult<String> {
+        let Some(session) = self.active_tab_mut() else {
+            return Err(nigito_core::CoreError::UndoStackEmpty("undo"));
+        };
+        let outcome = session.undo_ledger.pop_undo()?;
+        if let Err(err) = execute_undo_on_repo(&session.tab.root_path, &outcome.entry) {
+            // Roll back ledger state if the Git disk operation failed.
+            let _ = session.undo_ledger.pop_redo();
+            session.undo_ledger.record(outcome.entry);
+            return Err(err);
+        }
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(outcome.entry.description)
+    }
+
+    pub fn redo_active(&mut self) -> CoreResult<String> {
+        let Some(session) = self.active_tab_mut() else {
+            return Err(nigito_core::CoreError::UndoStackEmpty("redo"));
+        };
+        let outcome = session.undo_ledger.pop_redo()?;
+        execute_redo_on_repo(&session.tab.root_path, &outcome.entry)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(outcome.entry.description)
+    }
+
     pub fn select_diff_file_active(&mut self, path: PathBuf, staged: bool) -> CoreResult<()> {
         let Some(session) = self.active_tab_mut() else {
             return Ok(());
@@ -509,7 +697,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Registers a synthetic/preview tab (useful for unit tests).
     pub fn push_tab(&mut self, tab: RepositoryTab) -> usize {
         if let Some(existing_idx) = self.tabs.iter().position(|s| s.tab.id == tab.id) {
             self.active_index = Some(existing_idx);
@@ -545,7 +732,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Records a repository path at the front of the MRU recent list.
     pub fn record_recent(&mut self, path: PathBuf) {
         self.recent_repos.retain(|existing| existing != &path);
         self.recent_repos.insert(0, path);
@@ -580,7 +766,7 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 mod tests {
-    use nigito_core::{CommitPage, Signature, StashEntry};
+    use nigito_core::{CommitPage, Signature};
 
     use super::*;
 
