@@ -1,13 +1,17 @@
 //! Native GPUI presentation layer for NiGiTo (Linear / Zed aesthetic, Light & Dark themes).
 
 pub mod shell;
+pub mod status_bar;
+pub mod tab_bar;
 pub mod theme;
+pub mod toolbar;
+pub mod welcome;
 
 use std::path::PathBuf;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
-use nigito_session::WorkspaceManager;
+use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 
 use crate::shell::NiGiToShell;
 
@@ -24,15 +28,24 @@ pub fn launch_desktop_app(initial_repos: Vec<PathBuf>) {
             ..Default::default()
         };
 
+        let settings_store = JsonFileSettingsStore::for_default_location();
+        let persisted = settings_store.load();
+
         let mut workspace = WorkspaceManager::new();
+        workspace.restore_from_settings(&persisted);
+
         for path in &initial_repos {
             if let Err(err) = workspace.open_local_repository(path) {
                 tracing::warn!(path = %path.display(), error = %err, "skipping invalid initial repository");
             }
         }
 
+        if let Err(err) = settings_store.save(&workspace.to_settings()) {
+            tracing::warn!(error = %err, "failed to persist initial workspace settings");
+        }
+
         cx.open_window(options, |_, cx| {
-            cx.new(|_| NiGiToShell::new(workspace))
+            cx.new(|_| NiGiToShell::new(workspace, settings_store))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

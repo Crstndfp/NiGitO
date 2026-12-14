@@ -1,26 +1,112 @@
+use std::path::PathBuf;
+
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use nigito_core::{ThemeMode, ThemeTokens};
-use nigito_session::WorkspaceManager;
+use nigito_core::ThemeTokens;
+use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 
+use crate::status_bar::render_status_bar;
+use crate::tab_bar::render_tab_bar;
 use crate::theme::GpuiTheme;
+use crate::toolbar::render_toolbar;
+use crate::welcome::render_welcome_view;
 
-/// Root GPUI view implementing the Linear/Zed-inspired 3-pane NiGiTo shell:
-/// - Top Tab Bar (multi-repo tabs + Light/Dark theme toggle)
-/// - Contextual Action Toolbar (Repo/Branch breadcrumb, Undo/Redo, Pull, Push, Branch, Stash/Pop)
-/// - Left Refs Sidebar (LOCAL / REMOTE filterable tree)
-/// - Center Commit DAG viewport (// WIP + paginated graph)
-/// - Right Inspector (Staging Unstaged/Staged + Commit Composer)
+/// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell:
+/// - Top Tab Bar (multi-repo tabs with close `×`, `+ Open` native folder picker, Light/Dark toggle)
+/// - Contextual Action Toolbar (Repo/Branch breadcrumb, Undo/Redo, Fetch, Pull, Push, Branch, Stash/Pop)
+/// - Optional Security Audit & Error banners
+/// - 3-Pane Workspace (Left Refs | Center DAG // WIP | Right Staging & Commit) or Welcome screen
+/// - Compact Bottom Status Bar
 pub struct NiGiToShell {
     workspace: WorkspaceManager,
+    settings_store: JsonFileSettingsStore,
+    status_error: Option<String>,
 }
 
 impl NiGiToShell {
     #[must_use]
-    pub fn new(workspace: WorkspaceManager) -> Self {
-        Self { workspace }
+    pub fn new(workspace: WorkspaceManager, settings_store: JsonFileSettingsStore) -> Self {
+        Self {
+            workspace,
+            settings_store,
+            status_error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &WorkspaceManager {
+        &self.workspace
+    }
+
+    fn persist_settings(&self) {
+        if let Err(err) = self.settings_store.save(&self.workspace.to_settings()) {
+            tracing::warn!(error = %err, "failed to persist workspace settings");
+        }
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.workspace.toggle_light_dark();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.workspace.select_tab(idx);
+        self.status_error = None;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.workspace.close_tab(idx);
+        self.status_error = None;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn open_repository_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.workspace.open_local_repository(&path) {
+            Ok(_) => {
+                self.status_error = None;
+                self.persist_settings();
+            }
+            Err(err) => {
+                self.status_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launches the native OS directory picker (`xdg-desktop-portal` on CachyOS KDE)
+    /// and opens the selected Git repository in a new tab.
+    pub fn prompt_open_repository(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Git Repository".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        shell.open_repository_path(path, cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    shell.status_error = Some(format!("Folder picker error: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn resolved_theme(&self) -> GpuiTheme {
@@ -28,169 +114,68 @@ impl NiGiToShell {
         GpuiTheme::from(tokens)
     }
 
-    fn render_tab_bar(&self, theme: GpuiTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_idx = self.workspace.active_index();
-        let theme_label = match self.workspace.theme_mode() {
-            ThemeMode::Dark | ThemeMode::System => "Light",
-            ThemeMode::Light => "Dark",
-        };
-
-        let mut tab_strip = div().flex().flex_row().items_center().gap_1().flex_1();
-
-        if self.workspace.tabs().is_empty() {
-            tab_strip = tab_strip.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.bg_elevated)
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child("Welcome — Open or Clone Repository"),
-            );
-        } else {
-            for (idx, session) in self.workspace.tabs().iter().enumerate() {
-                let is_active = Some(idx) == active_idx;
-                let bg = if is_active {
-                    theme.bg_elevated
-                } else {
-                    theme.bg_sidebar
-                };
-                let text = if is_active {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                };
-
-                tab_strip = tab_strip.child(
+    fn render_error_banner(&self, theme: GpuiTheme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let message = self.status_error.clone()?;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .bg(theme.bg_elevated)
+                .border_b_1()
+                .border_color(theme.git_deleted)
+                .text_xs()
+                .child(div().text_color(theme.git_deleted).child(message))
+                .child(
                     div()
-                        .id(("repo-tab", idx))
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(bg)
-                        .border_1()
-                        .border_color(if is_active {
-                            theme.border_strong
-                        } else {
-                            theme.bg_sidebar
-                        })
-                        .text_xs()
-                        .text_color(text)
+                        .id("dismiss-error-btn")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_color(theme.text_secondary)
+                        .hover(move |s| s.bg(theme.bg_hover))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.workspace.select_tab(idx);
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.status_error = None;
                             cx.notify();
                         }))
-                        .child(session.tab.display_name.clone()),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(38.0))
-            .px_3()
-            .bg(theme.bg_sidebar)
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .flex_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.accent_primary)
-                            .child("NiGiTo"),
-                    )
-                    .child(tab_strip),
-            )
-            .child(
-                div()
-                    .id("theme-toggle-btn")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.bg_elevated)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.workspace.toggle_light_dark();
-                        cx.notify();
-                    }))
-                    .child(format!("Theme: {theme_label}")),
-            )
+                        .child("Dismiss"),
+                ),
+        )
     }
 
-    fn render_toolbar(&self, theme: GpuiTheme) -> impl IntoElement {
-        let (repo_name, branch_name) = self
-            .workspace
-            .active_tab()
-            .map(|s| (s.tab.display_name.as_str(), s.tab.active_branch.as_str()))
-            .unwrap_or(("No Repository", "—"));
-
-        let actions = ["Undo", "Redo", "Fetch", "Pull", "Push", "Stash", "Pop"];
-        let mut action_bar = div().flex().flex_row().items_center().gap_1();
-        for label in actions {
-            action_bar = action_bar.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.bg_elevated)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(label),
-            );
+    fn render_security_banner(&self, theme: GpuiTheme) -> Option<impl IntoElement> {
+        let session = self.workspace.active_tab()?;
+        if session.security_findings.is_empty() {
+            return None;
         }
+        let keys: Vec<&str> = session
+            .security_findings
+            .iter()
+            .map(|f| f.config_key.as_str())
+            .collect();
+        let summary = format!(
+            "Security audit flagged potentially risky .git/config keys: {}",
+            keys.join(", ")
+        );
 
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px_3()
-            .bg(theme.bg_panel)
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(repo_name.to_string()),
-                    )
-                    .child(div().text_xs().text_color(theme.text_muted).child("/"))
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme.accent_soft)
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(branch_name.to_string()),
-                    ),
-            )
-            .child(action_bar)
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .py_1p5()
+                .bg(theme.bg_elevated)
+                .border_b_1()
+                .border_color(theme.git_warning)
+                .text_xs()
+                .text_color(theme.git_warning)
+                .child(summary),
+        )
     }
 
     fn render_refs_sidebar(&self, theme: GpuiTheme) -> impl IntoElement {
@@ -221,12 +206,7 @@ impl NiGiToShell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child("LOCAL"),
-                    )
+                    .child(div().text_xs().text_color(theme.text_muted).child("LOCAL"))
                     .child(
                         div()
                             .text_xs()
@@ -239,12 +219,7 @@ impl NiGiToShell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child("REMOTE"),
-                    )
+                    .child(div().text_xs().text_color(theme.text_muted).child("REMOTE"))
                     .child(
                         div()
                             .text_xs()
@@ -379,16 +354,26 @@ impl NiGiToShell {
 impl Render for NiGiToShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.resolved_theme();
+        let has_active_tab = self.workspace.active_tab().is_some();
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.bg_canvas)
             .text_color(theme.text_primary)
-            .child(self.render_tab_bar(theme, cx))
-            .child(self.render_toolbar(theme))
-            .child(
+            .child(render_tab_bar(self, theme, cx))
+            .child(render_toolbar(self.workspace.active_tab(), theme));
+
+        if let Some(banner) = self.render_error_banner(theme, cx) {
+            root = root.child(banner);
+        }
+        if let Some(security_banner) = self.render_security_banner(theme) {
+            root = root.child(security_banner);
+        }
+
+        if has_active_tab {
+            root = root.child(
                 div()
                     .flex()
                     .flex_row()
@@ -397,6 +382,11 @@ impl Render for NiGiToShell {
                     .child(self.render_refs_sidebar(theme))
                     .child(self.render_graph_viewport(theme))
                     .child(self.render_inspector_panel(theme)),
-            )
+            );
+        } else {
+            root = root.child(render_welcome_view(self, theme, cx));
+        }
+
+        root.child(render_status_bar(self.workspace.active_tab(), theme))
     }
 }

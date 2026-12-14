@@ -3050,6 +3050,8 @@ dependencies = [
  "nigito-git",
  "nigito-graph",
  "nigito-security",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

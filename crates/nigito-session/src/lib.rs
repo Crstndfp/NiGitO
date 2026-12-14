@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Multi-tab repository session lifecycle, debounced file watching,
-//! and per-tab Undo/Redo orchestration.
+//! Multi-tab repository session lifecycle, workspace persistence,
+//! debounced file watching, and per-tab Undo/Redo orchestration.
 
-use std::path::Path;
+pub mod settings;
+
+use std::path::{Path, PathBuf};
 
 use nigito_core::{
     CoreResult, FileListViewMode, RepoId, RepoSecurityAuditor, RepositoryTab, SecurityFinding,
@@ -12,6 +14,8 @@ use nigito_core::{
 use nigito_git::validate_local_git_repository;
 use nigito_graph::IncrementalGraphLayout;
 use nigito_security::LocalConfigSecurityAuditor;
+
+pub use settings::{AppSettings, JsonFileSettingsStore, MAX_RECENT_REPOS, SettingsStore};
 
 /// Isolated state owned by each open repository tab.
 #[derive(Debug)]
@@ -38,11 +42,12 @@ impl TabSession {
     }
 }
 
-/// Manages open repository tabs and global workspace preferences.
+/// Manages open repository tabs, MRU recent repositories, and global workspace preferences.
 #[derive(Debug)]
 pub struct WorkspaceManager {
     tabs: Vec<TabSession>,
     active_index: Option<usize>,
+    recent_repos: Vec<PathBuf>,
     theme_mode: ThemeMode,
 }
 
@@ -58,6 +63,7 @@ impl WorkspaceManager {
         Self {
             tabs: Vec::new(),
             active_index: None,
+            recent_repos: Vec::new(),
             theme_mode: ThemeMode::Dark,
         }
     }
@@ -79,6 +85,47 @@ impl WorkspaceManager {
         self.theme_mode
     }
 
+    /// Restores theme, open repository tabs, active focus, and recent list from persisted settings.
+    /// Repositories that no longer exist on disk are skipped without failing startup.
+    pub fn restore_from_settings(&mut self, settings: &AppSettings) {
+        self.theme_mode = settings.theme_mode;
+        self.recent_repos = settings
+            .recent_repos
+            .iter()
+            .take(MAX_RECENT_REPOS)
+            .cloned()
+            .collect();
+
+        for path in &settings.open_repos {
+            let _ = self.open_local_repository(path);
+        }
+
+        if let Some(active_path) = &settings.active_repo {
+            let canonical = active_path
+                .canonicalize()
+                .unwrap_or_else(|_| active_path.clone());
+            let target_id = RepoId::from_path(&canonical);
+            if let Some(idx) = self.tabs.iter().position(|s| s.tab.id == target_id) {
+                self.active_index = Some(idx);
+            }
+        }
+    }
+
+    /// Snapshots current workspace state for atomic XDG settings persistence.
+    #[must_use]
+    pub fn to_settings(&self) -> AppSettings {
+        AppSettings {
+            theme_mode: self.theme_mode,
+            open_repos: self
+                .tabs
+                .iter()
+                .map(|s| s.tab.root_path.clone())
+                .collect(),
+            active_repo: self.active_tab().map(|s| s.tab.root_path.clone()),
+            recent_repos: self.recent_repos.clone(),
+        }
+    }
+
     /// Opens a local repository in a new tab (or focuses it if already open),
     /// auditing `.git/config` before registering the session.
     pub fn open_local_repository(&mut self, path: &Path) -> CoreResult<usize> {
@@ -87,6 +134,7 @@ impl WorkspaceManager {
 
         if let Some(existing_idx) = self.tabs.iter().position(|s| s.tab.id == repo_id) {
             self.active_index = Some(existing_idx);
+            self.record_recent(canonical);
             return Ok(existing_idx);
         }
 
@@ -97,18 +145,21 @@ impl WorkspaceManager {
         self.tabs.push(TabSession::new(tab, findings));
         let idx = self.tabs.len() - 1;
         self.active_index = Some(idx);
+        self.record_recent(canonical);
         Ok(idx)
     }
 
-    /// Registers a synthetic/preview tab (useful for empty-state onboarding and unit tests).
+    /// Registers a synthetic/preview tab (useful for unit tests).
     pub fn push_tab(&mut self, tab: RepositoryTab) -> usize {
         if let Some(existing_idx) = self.tabs.iter().position(|s| s.tab.id == tab.id) {
             self.active_index = Some(existing_idx);
             return existing_idx;
         }
+        let path = tab.root_path.clone();
         self.tabs.push(TabSession::new(tab, Vec::new()));
         let idx = self.tabs.len() - 1;
         self.active_index = Some(idx);
+        self.record_recent(path);
         idx
     }
 
@@ -134,6 +185,18 @@ impl WorkspaceManager {
         }
     }
 
+    /// Records a repository path at the front of the MRU recent list.
+    pub fn record_recent(&mut self, path: PathBuf) {
+        self.recent_repos.retain(|existing| existing != &path);
+        self.recent_repos.insert(0, path);
+        self.recent_repos.truncate(MAX_RECENT_REPOS);
+    }
+
+    #[must_use]
+    pub fn recent_repos(&self) -> &[PathBuf] {
+        &self.recent_repos
+    }
+
     #[must_use]
     pub fn tabs(&self) -> &[TabSession] {
         &self.tabs
@@ -157,8 +220,6 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn sample_tab(name: &str) -> RepositoryTab {
@@ -196,5 +257,32 @@ mod tests {
         assert_eq!(manager.theme_mode(), ThemeMode::Dark);
         assert_eq!(manager.toggle_light_dark(), ThemeMode::Light);
         assert_eq!(manager.toggle_light_dark(), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn caps_and_deduplicates_recent_repositories_mru() {
+        let mut manager = WorkspaceManager::new();
+        for i in 0..15 {
+            manager.record_recent(PathBuf::from(format!("/repos/r{i}")));
+        }
+        assert_eq!(manager.recent_repos().len(), MAX_RECENT_REPOS);
+        assert_eq!(manager.recent_repos()[0], PathBuf::from("/repos/r14"));
+
+        manager.record_recent(PathBuf::from("/repos/r10"));
+        assert_eq!(manager.recent_repos()[0], PathBuf::from("/repos/r10"));
+        assert_eq!(manager.recent_repos().len(), MAX_RECENT_REPOS);
+    }
+
+    #[test]
+    fn snapshots_settings_for_persistence() {
+        let mut manager = WorkspaceManager::new();
+        manager.set_theme_mode(ThemeMode::Light);
+        manager.push_tab(sample_tab("Alpha"));
+        manager.push_tab(sample_tab("Beta"));
+
+        let snapshot = manager.to_settings();
+        assert_eq!(snapshot.theme_mode, ThemeMode::Light);
+        assert_eq!(snapshot.open_repos.len(), 2);
+        assert_eq!(snapshot.active_repo, Some(PathBuf::from("/repos/Beta")));
     }
 }
