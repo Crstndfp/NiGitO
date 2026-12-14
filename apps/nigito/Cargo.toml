@@ -1,0 +1,10 @@
+[package]
+name = "nigito"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nigito-ui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

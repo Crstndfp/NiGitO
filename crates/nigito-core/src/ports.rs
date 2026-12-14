@@ -1,0 +1,129 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use crate::error::CoreResult;
+use crate::model::{
+    BranchRef, CommitOid, CommitPage, CommitPageRequest, CommitRequest, FileDiff, PullStrategy,
+    PushMode, RemoteInfo, RepositoryTab, StashEntry, WorktreeStatus,
+};
+use crate::security::{RedactedSecret, SecurityFinding};
+
+/// Shared cancellation signal for long-running remote or scan operations.
+pub type CancellationToken = Arc<AtomicBool>;
+
+/// Progress update emitted during asynchronous remote transfers (`clone`, `fetch`, `pull`, `push`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteProgress {
+    pub phase: String,
+    pub completed: u64,
+    pub total: Option<u64>,
+}
+
+/// Callback invoked incrementally during remote network operations.
+pub type ProgressCallback = Arc<dyn Fn(RemoteProgress) + Send + Sync>;
+
+/// High-speed read-only repository operations (backed by `gitoxide` / `gix`).
+/// Segregated per ISP so graph/inspector consumers never depend on mutating APIs.
+pub trait GitReadPort: Send + Sync {
+    fn inspect_repository(&self, repo_path: &Path) -> CoreResult<RepositoryTab>;
+    fn list_refs(&self, repo_path: &Path) -> CoreResult<Vec<BranchRef>>;
+    fn list_remotes(&self, repo_path: &Path) -> CoreResult<Vec<RemoteInfo>>;
+    fn read_commit_page(
+        &self,
+        repo_path: &Path,
+        request: &CommitPageRequest,
+    ) -> CoreResult<CommitPage>;
+    fn read_worktree_status(&self, repo_path: &Path) -> CoreResult<WorktreeStatus>;
+    fn read_file_inline_diff(
+        &self,
+        repo_path: &Path,
+        file_path: &Path,
+        staged: bool,
+    ) -> CoreResult<FileDiff>;
+    fn list_stashes(&self, repo_path: &Path) -> CoreResult<Vec<StashEntry>>;
+}
+
+/// Whole-file staging and local commit operations (Phase 1 scope).
+pub trait GitStagingPort: Send + Sync {
+    fn stage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+    fn stage_all(&self, repo_path: &Path) -> CoreResult<()>;
+    fn unstage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+    fn unstage_all(&self, repo_path: &Path) -> CoreResult<()>;
+    fn discard_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+    fn create_commit(&self, repo_path: &Path, request: &CommitRequest) -> CoreResult<CommitOid>;
+}
+
+/// Stash management operations (`Stash` / `Pop` / `Apply` / `Drop`).
+pub trait GitStashPort: Send + Sync {
+    fn stash_push(
+        &self,
+        repo_path: &Path,
+        message: Option<&str>,
+        include_untracked: bool,
+    ) -> CoreResult<()>;
+    fn stash_pop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
+    fn stash_apply(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
+    fn stash_drop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
+}
+
+/// Remote network operations executed via sanitized `git` CLI subprocesses.
+pub trait GitRemotePort: Send + Sync {
+    fn clone_repo(
+        &self,
+        url: &str,
+        destination: &Path,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<RepositoryTab>;
+
+    fn fetch(
+        &self,
+        repo_path: &Path,
+        remote: Option<&str>,
+        prune: bool,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()>;
+
+    fn pull(
+        &self,
+        repo_path: &Path,
+        remote: &str,
+        branch: &str,
+        strategy: PullStrategy,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()>;
+
+    fn push(
+        &self,
+        repo_path: &Path,
+        remote: &str,
+        branch: &str,
+        mode: PushMode,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()>;
+
+    fn add_remote(&self, repo_path: &Path, name: &str, url: &str) -> CoreResult<()>;
+    fn remove_remote(&self, repo_path: &Path, name: &str) -> CoreResult<()>;
+}
+
+/// Platform-agnostic secure credential storage (KWallet / Secret Service on Linux, Keychain on macOS).
+pub trait SecretStore: Send + Sync {
+    fn store_pat(&self, host: &str, username: &str, token: &RedactedSecret) -> CoreResult<()>;
+    fn retrieve_pat(&self, host: &str, username: &str) -> CoreResult<Option<RedactedSecret>>;
+    fn delete_pat(&self, host: &str, username: &str) -> CoreResult<()>;
+}
+
+/// Inspects local repository configuration before opening to guard against untrusted hooks/commands.
+pub trait RepoSecurityAuditor: Send + Sync {
+    fn audit_repo_config(&self, repo_path: &Path) -> CoreResult<Vec<SecurityFinding>>;
+}
+
+/// Phase 2 extension port (OCP) for hosting providers (GitHub, Azure DevOps, GitLab).
+/// Defined upfront so future Workspace Sync & Pull Requests plug in without modifying Phase 1 crates.
+pub trait HostingProviderPort: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+}
