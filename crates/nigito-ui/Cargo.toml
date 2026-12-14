@@ -8,5 +8,6 @@ license.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 nigito-core.workspace = true
+nigito-graph.workspace = true
 nigito-session.workspace = true
 tracing.workspace = true

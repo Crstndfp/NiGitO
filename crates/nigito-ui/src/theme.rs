@@ -29,6 +29,16 @@ pub struct GpuiTheme {
     pub git_modified: Rgba,
     pub git_deleted: Rgba,
     pub git_warning: Rgba,
+    pub graph_lanes: [Rgba; 8],
+}
+
+impl GpuiTheme {
+    /// Deterministic lane color matching `ThemeTokens::lane_color`.
+    #[inline]
+    #[must_use]
+    pub fn lane_color(&self, color_index: usize) -> Rgba {
+        self.graph_lanes[color_index % self.graph_lanes.len()]
+    }
 }
 
 impl From<ThemeTokens> for GpuiTheme {
@@ -52,6 +62,7 @@ impl From<ThemeTokens> for GpuiTheme {
             git_modified: to_gpui_rgb(tokens.git_modified),
             git_deleted: to_gpui_rgb(tokens.git_deleted),
             git_warning: to_gpui_rgb(tokens.git_warning),
+            graph_lanes: tokens.graph_lanes.map(to_gpui_rgb),
         }
     }
 }

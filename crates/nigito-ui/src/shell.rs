@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, div,
 };
-use nigito_core::ThemeTokens;
+use nigito_core::{CommitOid, RefScope, ThemeTokens};
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 
+use crate::graph_view::render_graph_viewport;
+use crate::inspector::render_inspector_panel;
+use crate::refs_sidebar::render_refs_sidebar;
 use crate::status_bar::render_status_bar;
 use crate::tab_bar::render_tab_bar;
 use crate::theme::GpuiTheme;
@@ -15,29 +19,47 @@ use crate::welcome::render_welcome_view;
 
 /// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell:
 /// - Top Tab Bar (multi-repo tabs with close `×`, `+ Open` native folder picker, Light/Dark toggle)
-/// - Contextual Action Toolbar (Repo/Branch breadcrumb, Undo/Redo, Fetch, Pull, Push, Branch, Stash/Pop)
+/// - Contextual Action Toolbar (Repo/Branch breadcrumb, Refresh, Undo/Redo, Fetch, Pull, Push, Branch, Stash/Pop)
 /// - Optional Security Audit & Error banners
-/// - 3-Pane Workspace (Left Refs | Center DAG // WIP | Right Staging & Commit) or Welcome screen
+/// - 3-Pane Workspace (Left Refs Sidebar | Center Virtualized GPU DAG | Right Inspector) or Welcome screen
 /// - Compact Bottom Status Bar
 pub struct NiGiToShell {
     workspace: WorkspaceManager,
     settings_store: JsonFileSettingsStore,
     status_error: Option<String>,
+    graph_scroll_handle: UniformListScrollHandle,
+    filter_focus: FocusHandle,
 }
 
 impl NiGiToShell {
     #[must_use]
-    pub fn new(workspace: WorkspaceManager, settings_store: JsonFileSettingsStore) -> Self {
+    pub fn new(
+        workspace: WorkspaceManager,
+        settings_store: JsonFileSettingsStore,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             workspace,
             settings_store,
             status_error: None,
+            graph_scroll_handle: UniformListScrollHandle::new(),
+            filter_focus: cx.focus_handle(),
         }
     }
 
     #[must_use]
     pub fn workspace(&self) -> &WorkspaceManager {
         &self.workspace
+    }
+
+    #[must_use]
+    pub fn graph_scroll_handle(&self) -> UniformListScrollHandle {
+        self.graph_scroll_handle.clone()
+    }
+
+    #[must_use]
+    pub fn filter_focus_handle(&self) -> FocusHandle {
+        self.filter_focus.clone()
     }
 
     fn persist_settings(&self) {
@@ -55,6 +77,8 @@ impl NiGiToShell {
     pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.workspace.select_tab(idx);
         self.status_error = None;
+        self.graph_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
         self.persist_settings();
         cx.notify();
     }
@@ -70,6 +94,8 @@ impl NiGiToShell {
         match self.workspace.open_local_repository(&path) {
             Ok(_) => {
                 self.status_error = None;
+                self.graph_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
                 self.persist_settings();
             }
             Err(err) => {
@@ -77,6 +103,88 @@ impl NiGiToShell {
             }
         }
         cx.notify();
+    }
+
+    pub fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
+        self.workspace.refresh_active();
+        cx.notify();
+    }
+
+    pub fn load_more_commits(&mut self, cx: &mut Context<Self>) {
+        let added = self.workspace.load_more_commits_active();
+        if added > 0 {
+            cx.notify();
+        }
+    }
+
+    pub fn select_wip(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.selected_commit_index = None;
+            cx.notify();
+        }
+    }
+
+    pub fn select_commit(&mut self, commit_idx: usize, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.selected_commit_index = Some(commit_idx);
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_commit(&mut self, target: &CommitOid, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab_mut() else {
+            return;
+        };
+        if let Some(commit_idx) = session.find_commit_index(target) {
+            session.selected_commit_index = Some(commit_idx);
+            // Row 0 is // WIP, so commit `commit_idx` sits at `commit_idx + 1`.
+            self.graph_scroll_handle
+                .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_refs_section(&mut self, scope: RefScope, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            match scope {
+                RefScope::Local => session.local_expanded = !session.local_expanded,
+                RefScope::Remote => session.remote_expanded = !session.remote_expanded,
+                RefScope::Tag => session.tags_expanded = !session.tags_expanded,
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn focus_refs_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_focus.focus(window, cx);
+    }
+
+    pub fn clear_refs_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.refs_filter.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn handle_refs_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab_mut() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "backspace" {
+            session.refs_filter.pop();
+            cx.notify();
+        } else if key == "escape" {
+            session.refs_filter.clear();
+            cx.notify();
+        } else if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            session.refs_filter.push_str(text);
+            cx.notify();
+        }
     }
 
     /// Launches the native OS directory picker (`xdg-desktop-portal` on CachyOS KDE)
@@ -114,8 +222,16 @@ impl NiGiToShell {
         GpuiTheme::from(tokens)
     }
 
-    fn render_error_banner(&self, theme: GpuiTheme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let message = self.status_error.clone()?;
+    fn render_error_banner(
+        &self,
+        theme: GpuiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let message = self
+            .status_error
+            .clone()
+            .or_else(|| self.workspace.active_tab().and_then(|s| s.graph_error.clone()))?;
+
         Some(
             div()
                 .flex()
@@ -140,6 +256,9 @@ impl NiGiToShell {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.status_error = None;
+                            if let Some(session) = this.workspace.active_tab_mut() {
+                                session.graph_error = None;
+                            }
                             cx.notify();
                         }))
                         .child("Dismiss"),
@@ -177,184 +296,11 @@ impl NiGiToShell {
                 .child(summary),
         )
     }
-
-    fn render_refs_sidebar(&self, theme: GpuiTheme) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .w(px(230.0))
-            .h_full()
-            .p_3()
-            .gap_3()
-            .bg(theme.bg_sidebar)
-            .border_r_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.bg_canvas)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child("Filter refs (Ctrl+Alt+F)"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.text_muted).child("LOCAL"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child("Loaded via gix in Hito 2"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.text_muted).child("REMOTE"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child("SSH & HTTPS (PAT)"),
-                    ),
-            )
-    }
-
-    fn render_graph_viewport(&self, theme: GpuiTheme) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .bg(theme.bg_canvas)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(30.0))
-                    .px_3()
-                    .gap_4()
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child("BRANCH / TAG")
-                    .child("GRAPH")
-                    .child("COMMIT MESSAGE"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(34.0))
-                    .px_3()
-                    .gap_3()
-                    .bg(theme.bg_active)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme.bg_elevated)
-                            .text_xs()
-                            .text_color(theme.git_modified)
-                            .child("// WIP"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child("Working Tree — Virtualized GPU DAG Canvas ready for Hito 2"),
-                    ),
-            )
-    }
-
-    fn render_inspector_panel(&self, theme: GpuiTheme) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .w(px(340.0))
-            .h_full()
-            .bg(theme.bg_panel)
-            .border_l_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .p_3()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child("Working Tree Changes (Path | Tree)"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child("Unstaged Files (0)"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child("Staged Files (0)"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .p_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.bg_canvas)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child("Commit summary (72)"),
-                    )
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(theme.accent_primary)
-                            .text_xs()
-                            .text_color(theme.accent_text_on_solid)
-                            .child("Stage Changes to Commit"),
-                    ),
-            )
-    }
 }
 
 impl Render for NiGiToShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.resolved_theme();
-        let has_active_tab = self.workspace.active_tab().is_some();
 
         let mut root = div()
             .flex()
@@ -363,7 +309,7 @@ impl Render for NiGiToShell {
             .bg(theme.bg_canvas)
             .text_color(theme.text_primary)
             .child(render_tab_bar(self, theme, cx))
-            .child(render_toolbar(self.workspace.active_tab(), theme));
+            .child(render_toolbar(self.workspace.active_tab(), theme, cx));
 
         if let Some(banner) = self.render_error_banner(theme, cx) {
             root = root.child(banner);
@@ -372,16 +318,17 @@ impl Render for NiGiToShell {
             root = root.child(security_banner);
         }
 
-        if has_active_tab {
+        if let Some(session) = self.workspace.active_tab() {
             root = root.child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .size_full()
-                    .child(self.render_refs_sidebar(theme))
-                    .child(self.render_graph_viewport(theme))
-                    .child(self.render_inspector_panel(theme)),
+                    .overflow_hidden()
+                    .child(render_refs_sidebar(self, session, theme, cx))
+                    .child(render_graph_viewport(self, session, theme, cx))
+                    .child(render_inspector_panel(session, theme)),
             );
         } else {
             root = root.child(render_welcome_view(self, theme, cx));

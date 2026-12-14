@@ -1,16 +1,43 @@
-use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
+};
 use nigito_session::TabSession;
 
+use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
-/// Renders the contextual repository/branch breadcrumb and primary Git action buttons.
-pub fn render_toolbar(active: Option<&TabSession>, theme: GpuiTheme) -> impl IntoElement {
+/// Renders the contextual repository/branch breadcrumb, Refresh button, and primary Git actions.
+pub fn render_toolbar(
+    active: Option<&TabSession>,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
     let (repo_name, branch_name) = active
         .map(|s| (s.tab.display_name.as_str(), s.tab.active_branch.as_str()))
         .unwrap_or(("No Repository", "—"));
 
     let actions = ["Undo", "Redo", "Fetch", "Pull", "Push", "Branch", "Stash", "Pop"];
     let mut action_bar = div().flex().flex_row().items_center().gap_1p5();
+
+    action_bar = action_bar.child(
+        div()
+            .id("toolbar-refresh-btn")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
+            .text_xs()
+            .text_color(theme.text_primary)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.refresh_active_repo(cx);
+            }))
+            .child("↻ Refresh"),
+    );
 
     for label in actions {
         action_bar = action_bar.child(

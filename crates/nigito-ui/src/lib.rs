@@ -1,5 +1,8 @@
 //! Native GPUI presentation layer for NiGiTo (Linear / Zed aesthetic, Light & Dark themes).
 
+pub mod graph_view;
+pub mod inspector;
+pub mod refs_sidebar;
 pub mod shell;
 pub mod status_bar;
 pub mod tab_bar;
@@ -45,7 +48,7 @@ pub fn launch_desktop_app(initial_repos: Vec<PathBuf>) {
         }
 
         cx.open_window(options, |_, cx| {
-            cx.new(|_| NiGiToShell::new(workspace, settings_store))
+            cx.new(|cx| NiGiToShell::new(workspace, settings_store, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

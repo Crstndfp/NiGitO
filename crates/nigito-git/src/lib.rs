@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
 //! Hybrid Git Engine adapter:
-//! - Fast lock-free reads via `gitoxide` (`gix`) in Hito 2–3.
-//! - Sanitized system `git` CLI subprocesses (never via shell) for remote/write ops in Hito 3–4.
+//! - Fast lock-free reads via `gitoxide` (`gix`) (`GixGitReader`).
+//! - Sanitized system `git` CLI subprocesses (never via shell) for remote/write ops (Hito 3–4).
+
+pub mod reader;
 
 use std::path::Path;
 
-use nigito_core::{CoreError, CoreResult, RepositoryTab, RepoId};
+use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
+
+pub use reader::GixGitReader;
 
 /// Verifies that a directory contains a Git repository without invoking external shells.
 pub fn validate_local_git_repository(path: &Path) -> CoreResult<RepositoryTab> {
