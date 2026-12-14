@@ -5,7 +5,7 @@ pub mod theme;
 
 use std::path::PathBuf;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 use nigito_session::WorkspaceManager;
 
@@ -17,6 +17,10 @@ pub fn launch_desktop_app(initial_repos: Vec<PathBuf>) {
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("NiGiTo".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 

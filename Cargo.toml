@@ -32,4 +32,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Native GPU UI framework
 gpui = "0.3"
-gpui_platform = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
