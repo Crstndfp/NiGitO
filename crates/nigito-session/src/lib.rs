@@ -16,8 +16,8 @@ use nigito_core::{
     DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitHistoryPort, GitReadPort,
     GitRemotePort, GitStagingPort, GitStashPort, InProgressOperation, PullStrategy, PushMode,
     RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab, ResetMode,
-    SecretStore, SecurityFinding, StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger,
-    WorktreeStatus,
+    SecretStore, SecurityFinding, SshKeyInfo, StashEntry, ThemeMode, UndoActionKind, UndoEntry,
+    UndoLedger, WorktreeStatus,
 };
 use nigito_git::{
     GixGitReader, SanitizedGitHistory, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash,
@@ -25,7 +25,7 @@ use nigito_git::{
     validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
-use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore};
+use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore, SshKeyManager};
 
 pub use diff_layout::{
     InlineDiffRow, SideBySideCell, SideBySideRow, build_inline_rows, build_side_by_side_rows,
@@ -343,6 +343,9 @@ pub struct WorkspaceManager {
     recent_repos: Vec<PathBuf>,
     theme_mode: ThemeMode,
     secret_store: Arc<OsSecretStore>,
+    ssh_key_manager: SshKeyManager,
+    default_ssh_key: Option<PathBuf>,
+    repo_ssh_keys: HashMap<PathBuf, PathBuf>,
 }
 
 impl Default for WorkspaceManager {
@@ -360,12 +363,90 @@ impl WorkspaceManager {
             recent_repos: Vec::new(),
             theme_mode: ThemeMode::Dark,
             secret_store: Arc::new(OsSecretStore::new()),
+            ssh_key_manager: SshKeyManager::for_default_locations(),
+            default_ssh_key: None,
+            repo_ssh_keys: HashMap::new(),
+        }
+    }
+
+    /// Resolves the effective SSH identity file for `repo_path` (per-repo override -> global default -> None = system ssh-agent).
+    #[must_use]
+    pub fn effective_ssh_key_for_repo(&self, repo_path: Option<&Path>) -> Option<PathBuf> {
+        if let Some(path) = repo_path
+            && let Some(bound) = self.repo_ssh_keys.get(path)
+            && bound.is_file()
+        {
+            return Some(bound.clone());
+        }
+        self.default_ssh_key.clone().filter(|p| p.is_file())
+    }
+
+    #[must_use]
+    pub fn active_repo_ssh_binding(&self) -> Option<&PathBuf> {
+        self.active_tab()
+            .and_then(|s| self.repo_ssh_keys.get(&s.tab.root_path))
+    }
+
+    #[must_use]
+    pub fn default_ssh_key(&self) -> Option<&PathBuf> {
+        self.default_ssh_key.as_ref()
+    }
+
+    pub fn set_default_ssh_key(&mut self, key_path: Option<PathBuf>) {
+        self.default_ssh_key = key_path;
+    }
+
+    pub fn set_active_repo_ssh_key(&mut self, key_path: Option<PathBuf>) {
+        let Some(repo_root) = self.active_tab().map(|s| s.tab.root_path.clone()) else {
+            return;
+        };
+        match key_path {
+            Some(path) => {
+                self.repo_ssh_keys.insert(repo_root, path);
+            }
+            None => {
+                self.repo_ssh_keys.remove(&repo_root);
+            }
         }
     }
 
     #[must_use]
+    pub fn list_ssh_keys(&self) -> Vec<SshKeyInfo> {
+        self.ssh_key_manager.list_keys(Some(&self.secret_store))
+    }
+
+    pub fn generate_ed25519_ssh_key(
+        &self,
+        name: &str,
+        comment: &str,
+        passphrase: &str,
+    ) -> CoreResult<SshKeyInfo> {
+        let pass_opt = (!passphrase.is_empty()).then(|| RedactedSecret::new(passphrase));
+        self.ssh_key_manager.generate_ed25519_key(
+            name,
+            comment,
+            pass_opt.as_ref(),
+            Some(&self.secret_store),
+            None,
+        )
+    }
+
+    pub fn delete_managed_ssh_key(&mut self, key_name: &str) -> CoreResult<()> {
+        let target_path = self.ssh_key_manager.managed_dir().join(key_name.trim());
+        self.ssh_key_manager
+            .delete_managed_key(key_name, Some(&self.secret_store))?;
+        if self.default_ssh_key.as_deref() == Some(target_path.as_path()) {
+            self.default_ssh_key = None;
+        }
+        self.repo_ssh_keys.retain(|_, v| v != &target_path);
+        Ok(())
+    }
+
+    #[must_use]
     pub fn remote_adapter(&self) -> SanitizedGitRemote {
-        SanitizedGitRemote::new(Arc::clone(&self.secret_store))
+        let active_root = self.active_tab().map(|s| s.tab.root_path.as_path());
+        let ssh_key = self.effective_ssh_key_for_repo(active_root);
+        SanitizedGitRemote::new(Arc::clone(&self.secret_store)).with_ssh_identity_file(ssh_key)
     }
 
     #[must_use]
@@ -406,6 +487,8 @@ impl WorkspaceManager {
 
     pub fn restore_from_settings(&mut self, settings: &AppSettings) {
         self.theme_mode = settings.theme_mode;
+        self.default_ssh_key = settings.default_ssh_key.clone();
+        self.repo_ssh_keys = settings.repo_ssh_keys.clone();
         self.recent_repos = settings
             .recent_repos
             .iter()
@@ -439,6 +522,8 @@ impl WorkspaceManager {
                 .collect(),
             active_repo: self.active_tab().map(|s| s.tab.root_path.clone()),
             recent_repos: self.recent_repos.clone(),
+            default_ssh_key: self.default_ssh_key.clone(),
+            repo_ssh_keys: self.repo_ssh_keys.clone(),
         }
     }
 

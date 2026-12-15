@@ -12,7 +12,7 @@ use nigito_core::{
     CancellationToken, CommitOid, CoreError, DiffViewMode, FileListViewMode, GitRemotePort,
     PullStrategy, PushMode, RefScope, RemoteProgress, ResetMode, ThemeTokens,
 };
-use nigito_security::trust_and_append_ssh_host_key;
+use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 use zeroize::Zeroizing;
 
@@ -618,6 +618,7 @@ impl NiGiToShell {
                 ActiveModal::Clone { active_field, .. }
                 | ActiveModal::Remotes { active_field, .. }
                 | ActiveModal::CreateTagAt { active_field, .. }
+                | ActiveModal::SshKeys { active_field, .. }
                 | ActiveModal::PatCredentials { active_field, .. } => {
                     *active_field = field_idx;
                 }
@@ -688,6 +689,18 @@ impl NiGiToShell {
                 1 => username.push_str(text),
                 _ => token.push_str(text),
             },
+            ActiveModal::SshKeys {
+                new_key_name,
+                comment,
+                passphrase,
+                test_host,
+                active_field,
+            } => match *active_field {
+                0 => new_key_name.push_str(text),
+                1 => comment.push_str(text),
+                2 => passphrase.push_str(text),
+                _ => test_host.push_str(text),
+            },
             ActiveModal::SshHostKeyPrompt { .. }
             | ActiveModal::ConfirmHardReset { .. }
             | ActiveModal::BranchDropAction { .. } => {}
@@ -714,6 +727,9 @@ impl NiGiToShell {
                     }
                     ActiveModal::PatCredentials { active_field, .. } => {
                         *active_field = (*active_field + 1) % 3;
+                    }
+                    ActiveModal::SshKeys { active_field, .. } => {
+                        *active_field = (*active_field + 1) % 4;
                     }
                     _ => {}
                 }
@@ -778,6 +794,26 @@ impl NiGiToShell {
                             token.pop();
                         }
                     },
+                    ActiveModal::SshKeys {
+                        new_key_name,
+                        comment,
+                        passphrase,
+                        test_host,
+                        active_field,
+                    } => match *active_field {
+                        0 => {
+                            new_key_name.pop();
+                        }
+                        1 => {
+                            comment.pop();
+                        }
+                        2 => {
+                            passphrase.pop();
+                        }
+                        _ => {
+                            test_host.pop();
+                        }
+                    },
                     ActiveModal::SshHostKeyPrompt { .. }
                     | ActiveModal::ConfirmHardReset { .. }
                     | ActiveModal::BranchDropAction { .. } => {}
@@ -794,6 +830,10 @@ impl NiGiToShell {
                 Some(ActiveModal::CreateTagAt { .. }) => self.submit_create_tag_at_modal(cx),
                 Some(ActiveModal::Remotes { .. }) => self.submit_add_remote(cx),
                 Some(ActiveModal::PatCredentials { .. }) => self.submit_pat_modal(cx),
+                Some(ActiveModal::SshKeys { active_field: 3, .. }) => {
+                    self.trigger_test_ssh_connection(cx);
+                }
+                Some(ActiveModal::SshKeys { .. }) => self.submit_generate_ssh_key(cx),
                 _ => {}
             }
             return;
@@ -1312,6 +1352,139 @@ impl NiGiToShell {
         cx.notify();
     }
 
+    // --- Hito 2.3: Integrated SSH Key Manager Handlers ---
+
+    pub fn open_ssh_keys_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inferred_host = self
+            .workspace
+            .active_tab()
+            .and_then(|s| s.remotes.first())
+            .and_then(|r| nigito_security::extract_ssh_host(&r.fetch_url))
+            .unwrap_or_else(|| "github.com".to_string());
+
+        self.active_modal = Some(ActiveModal::SshKeys {
+            new_key_name: "nigito_ed25519".to_string(),
+            comment: "nigito".to_string(),
+            passphrase: Zeroizing::new(String::new()),
+            test_host: inferred_host,
+            active_field: 0,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn bind_ssh_key_to_active_repo(&mut self, key_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.workspace.set_active_repo_ssh_key(key_path);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn bind_global_ssh_key(&mut self, key_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.workspace.set_default_ssh_key(key_path);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub fn reset_ssh_to_system_agent(&mut self, cx: &mut Context<Self>) {
+        self.workspace.set_active_repo_ssh_key(None);
+        self.workspace.set_default_ssh_key(None);
+        self.persist_settings();
+        self.status_notice = Some("Reverted SSH authentication to system ssh-agent".to_string());
+        cx.notify();
+    }
+
+    pub fn submit_generate_ssh_key(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::SshKeys {
+            new_key_name,
+            comment,
+            passphrase,
+            ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+
+        match self.workspace.generate_ed25519_ssh_key(
+            &new_key_name,
+            &comment,
+            passphrase.as_str(),
+        ) {
+            Ok(info) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Generated ed25519 key '{}' ({})",
+                    info.name, info.fingerprint
+                ));
+                if let Some(ActiveModal::SshKeys {
+                    passphrase: p, ..
+                }) = self.active_modal.as_mut()
+                {
+                    p.clear();
+                }
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_managed_ssh_key(&mut self, key_name: &str, cx: &mut Context<Self>) {
+        match self.workspace.delete_managed_ssh_key(key_name) {
+            Ok(()) => {
+                self.persist_settings();
+                self.status_error = None;
+                self.status_notice = Some(format!("Deleted managed SSH key '{key_name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_test_ssh_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::SshKeys { test_host, .. }) = self.active_modal.clone() else {
+            return;
+        };
+        let active_root = self.workspace.active_tab().map(|s| s.tab.root_path.as_path());
+        let effective_key = self.workspace.effective_ssh_key_for_repo(active_root);
+        let secret_store = Arc::clone(self.workspace.secret_store());
+
+        self.status_error = None;
+        self.status_notice = Some(format!("Testing SSH connection to '{test_host}'..."));
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            SshKeyManager::test_ssh_connection(
+                &test_host,
+                effective_key.as_deref(),
+                Some(&secret_store),
+                None,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                match outcome {
+                    Ok(banner) => {
+                        shell.status_error = None;
+                        shell.status_notice = Some(format!("SSH OK: {banner}"));
+                    }
+                    Err(CoreError::HostKeyVerificationRequired { host, fingerprint }) => {
+                        shell.active_modal = Some(ActiveModal::SshHostKeyPrompt {
+                            host,
+                            detail: fingerprint,
+                        });
+                    }
+                    Err(err) => {
+                        shell.status_notice = None;
+                        shell.status_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn cancel_remote_job(&mut self, cx: &mut Context<Self>) {
         if let Some(ref job) = self.remote_job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -1812,7 +1985,11 @@ impl Render for NiGiToShell {
             root = root.child(render_welcome_view(self, theme, cx));
         }
 
-        root = root.child(render_status_bar(self.workspace.active_tab(), theme));
+        root = root.child(render_status_bar(
+            &self.workspace,
+            self.workspace.active_tab(),
+            theme,
+        ));
 
         if let Some(ref menu) = self.context_menu {
             let active_branch = self

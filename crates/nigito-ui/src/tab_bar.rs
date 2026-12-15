@@ -149,6 +149,24 @@ pub fn render_tab_bar(
                 .gap_1p5()
                 .child(
                     div()
+                        .id("ssh-keys-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.bg_elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_ssh_keys_modal(window, cx);
+                        }))
+                        .child("SSH Keys"),
+                )
+                .child(
+                    div()
                         .id("pat-vault-btn")
                         .px_2p5()
                         .py_1()

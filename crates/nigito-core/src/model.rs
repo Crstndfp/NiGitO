@@ -316,6 +316,19 @@ impl InProgressOperation {
     }
 }
 
+/// Metadata for a discovered (`~/.ssh/`) or NiGiTo-managed (`~/.config/nigito/ssh/`) SSH keypair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyInfo {
+    pub name: String,
+    pub private_key_path: PathBuf,
+    pub public_key_path: PathBuf,
+    pub public_key_openssh: String,
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub is_managed: bool,
+    pub has_stored_passphrase: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

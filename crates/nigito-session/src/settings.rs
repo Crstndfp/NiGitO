@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nigito_core::ThemeMode;
@@ -17,6 +18,10 @@ pub struct AppSettings {
     pub active_repo: Option<PathBuf>,
     #[serde(default)]
     pub recent_repos: Vec<PathBuf>,
+    #[serde(default)]
+    pub default_ssh_key: Option<PathBuf>,
+    #[serde(default)]
+    pub repo_ssh_keys: HashMap<PathBuf, PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -26,6 +31,8 @@ impl Default for AppSettings {
             open_repos: Vec::new(),
             active_repo: None,
             recent_repos: Vec::new(),
+            default_ssh_key: None,
+            repo_ssh_keys: HashMap::new(),
         }
     }
 }
@@ -145,6 +152,8 @@ mod tests {
             open_repos: vec![PathBuf::from("/repos/NiGiTo"), PathBuf::from("/repos/ShopCart")],
             active_repo: Some(PathBuf::from("/repos/ShopCart")),
             recent_repos: vec![PathBuf::from("/repos/NiGiTo")],
+            default_ssh_key: Some(PathBuf::from("/home/dev/.ssh/id_ed25519")),
+            repo_ssh_keys: HashMap::new(),
         };
 
         store.save(&original).expect("save succeeds");
