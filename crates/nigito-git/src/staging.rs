@@ -1,8 +1,9 @@
 use std::path::Path;
 
-use nigito_core::{CommitOid, CommitRequest, CoreError, CoreResult, GitStagingPort};
+use nigito_core::{CommitOid, CommitRequest, CoreError, CoreResult, DiffHunk, GitStagingPort};
 
 use crate::command::{extract_stderr, run_git, run_git_with_stdin};
+use crate::diff::build_single_hunk_patch;
 
 /// Whole-file staging, discard, and commit adapter backed by sanitized `git` CLI invocations.
 #[derive(Debug, Default, Clone, Copy)]
@@ -138,6 +139,60 @@ impl GitStagingPort for SanitizedGitStaging {
                 file_path.display()
             ))
         })
+    }
+
+    fn stage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()> {
+        if hunk.header.contains("(untracked file)") {
+            return self.stage_file(repo_path, file_path);
+        }
+        let patch = build_single_hunk_patch(file_path, hunk);
+        let output =
+            run_git_with_stdin(repo_path, &["apply", "--cached", "--whitespace=nowarn", "-"], &patch)?;
+        if !output.status.success() {
+            return Err(CoreError::GitWriteFailed(format!(
+                "failed to stage hunk in '{}': {}",
+                file_path.display(),
+                extract_stderr(&output)
+            )));
+        }
+        Ok(())
+    }
+
+    fn unstage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()> {
+        let patch = build_single_hunk_patch(file_path, hunk);
+        let output = run_git_with_stdin(
+            repo_path,
+            &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+            &patch,
+        )?;
+        if !output.status.success() {
+            return Err(CoreError::GitWriteFailed(format!(
+                "failed to unstage hunk in '{}': {}",
+                file_path.display(),
+                extract_stderr(&output)
+            )));
+        }
+        Ok(())
+    }
+
+    fn discard_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()> {
+        if hunk.header.contains("(untracked file)") {
+            return self.discard_file(repo_path, file_path);
+        }
+        let patch = build_single_hunk_patch(file_path, hunk);
+        let output = run_git_with_stdin(
+            repo_path,
+            &["apply", "--reverse", "--whitespace=nowarn", "-"],
+            &patch,
+        )?;
+        if !output.status.success() {
+            return Err(CoreError::GitWriteFailed(format!(
+                "failed to discard hunk in '{}': {}",
+                file_path.display(),
+                extract_stderr(&output)
+            )));
+        }
+        Ok(())
     }
 
     fn create_commit(&self, repo_path: &Path, request: &CommitRequest) -> CoreResult<CommitOid> {
@@ -279,6 +334,85 @@ mod tests {
             )
             .unwrap();
         assert_ne!(oid1, oid2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stages_unstages_discards_individual_hunks_and_reads_commit_diffs() {
+        let dir = make_repo("hunks");
+        let reader = GixGitReader::new();
+        let staging = SanitizedGitStaging::new();
+
+        // Create a 20-line file so edits near line 1 and line 20 produce 2 separate hunks.
+        let initial_lines: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
+        std::fs::write(dir.join("multi.txt"), format!("{}\n", initial_lines.join("\n"))).unwrap();
+        staging.stage_all(&dir).unwrap();
+        let commit_oid = staging
+            .create_commit(
+                &dir,
+                &CommitRequest {
+                    summary: "feat: add multi.txt".to_string(),
+                    description: None,
+                    amend: false,
+                },
+            )
+            .unwrap();
+
+        // Historical commit inspection returns `multi.txt` and its full diff.
+        let commit_files = reader.read_commit_files(&dir, &commit_oid).unwrap();
+        assert_eq!(commit_files.len(), 1);
+        assert_eq!(commit_files[0].path, Path::new("multi.txt"));
+        let commit_diff = reader
+            .read_commit_file_diff(&dir, &commit_oid, Path::new("multi.txt"))
+            .unwrap();
+        assert_eq!(commit_diff.hunks.len(), 1);
+
+        // Modify line 1 and line 20 -> 2 distinct hunks.
+        let mut modified = initial_lines;
+        modified[0] = "line 1 UPDATED".to_string();
+        modified[19] = "line 20 UPDATED".to_string();
+        std::fs::write(dir.join("multi.txt"), format!("{}\n", modified.join("\n"))).unwrap();
+
+        let diff_before = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), false)
+            .unwrap();
+        assert_eq!(diff_before.hunks.len(), 2);
+
+        // Stage ONLY hunk 0 -> 1 hunk staged, 1 hunk remains unstaged!
+        staging
+            .stage_hunk(&dir, Path::new("multi.txt"), &diff_before.hunks[0])
+            .unwrap();
+        let staged_diff = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), true)
+            .unwrap();
+        let unstaged_diff = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), false)
+            .unwrap();
+        assert_eq!(staged_diff.hunks.len(), 1);
+        assert_eq!(unstaged_diff.hunks.len(), 1);
+
+        // Unstage hunk 0 -> 0 staged, 2 unstaged!
+        staging
+            .unstage_hunk(&dir, Path::new("multi.txt"), &staged_diff.hunks[0])
+            .unwrap();
+        let staged_after_unstage = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), true)
+            .unwrap();
+        assert!(staged_after_unstage.hunks.is_empty());
+
+        // Discard hunk 1 -> only hunk 0 remains!
+        let both_unstaged = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), false)
+            .unwrap();
+        assert_eq!(both_unstaged.hunks.len(), 2);
+        staging
+            .discard_hunk(&dir, Path::new("multi.txt"), &both_unstaged.hunks[1])
+            .unwrap();
+        let after_discard = reader
+            .read_file_inline_diff(&dir, Path::new("multi.txt"), false)
+            .unwrap();
+        assert_eq!(after_discard.hunks.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

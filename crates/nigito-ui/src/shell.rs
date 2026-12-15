@@ -9,8 +9,8 @@ use gpui::{
     UniformListScrollHandle, Window, div,
 };
 use nigito_core::{
-    CancellationToken, CommitOid, CoreError, FileListViewMode, GitRemotePort, PullStrategy,
-    PushMode, RefScope, RemoteProgress, ThemeTokens,
+    CancellationToken, CommitOid, CoreError, DiffViewMode, FileListViewMode, GitRemotePort,
+    PullStrategy, PushMode, RefScope, RemoteProgress, ThemeTokens,
 };
 use nigito_security::trust_and_append_ssh_host_key;
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
@@ -198,20 +198,17 @@ impl NiGiToShell {
     }
 
     pub fn select_commit(&mut self, commit_idx: usize, cx: &mut Context<Self>) {
-        if let Some(session) = self.workspace.active_tab_mut() {
-            session.clear_inline_diff();
-            session.selected_commit_index = Some(commit_idx);
-            cx.notify();
-        }
+        self.workspace.select_commit_active(commit_idx);
+        cx.notify();
     }
 
     pub fn jump_to_commit(&mut self, target: &CommitOid, cx: &mut Context<Self>) {
-        let Some(session) = self.workspace.active_tab_mut() else {
-            return;
-        };
-        if let Some(commit_idx) = session.find_commit_index(target) {
-            session.clear_inline_diff();
-            session.selected_commit_index = Some(commit_idx);
+        let commit_idx = self
+            .workspace
+            .active_tab()
+            .and_then(|s| s.find_commit_index(target));
+        if let Some(commit_idx) = commit_idx {
+            self.workspace.select_commit_active(commit_idx);
             self.graph_scroll_handle
                 .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
             cx.notify();
@@ -288,6 +285,45 @@ impl NiGiToShell {
 
     pub fn select_diff_file(&mut self, path: PathBuf, staged: bool, cx: &mut Context<Self>) {
         match self.workspace.select_diff_file_active(path, staged) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn select_commit_diff_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.workspace.select_commit_diff_file_active(path) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn set_diff_view_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.diff_view_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn stage_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        match self.workspace.stage_hunk_active(hunk_index) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn unstage_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        match self.workspace.unstage_hunk_active(hunk_index) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn discard_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        match self.workspace.discard_hunk_active(hunk_index) {
             Ok(()) => self.status_error = None,
             Err(err) => self.status_error = Some(err.to_string()),
         }
@@ -1354,10 +1390,11 @@ impl Render for NiGiToShell {
         }
 
         if let Some(session) = self.workspace.active_tab() {
-            let center_pane = if let (Some(diff), Some((_, staged))) =
+            let center_pane = if let (Some(diff), Some((_, source))) =
                 (&session.selected_diff, &session.selected_diff_target)
             {
-                render_diff_viewport(diff, *staged, theme, cx).into_any_element()
+                render_diff_viewport(diff, source, session.diff_view_mode, theme, cx)
+                    .into_any_element()
             } else {
                 render_graph_viewport(self, session, theme, cx).into_any_element()
             };

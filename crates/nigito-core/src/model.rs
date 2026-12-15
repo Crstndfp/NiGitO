@@ -271,6 +271,22 @@ pub enum FileListViewMode {
     Tree,
 }
 
+/// Diff viewer presentation mode (`Inline` unified vs `SideBySide` split columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DiffViewMode {
+    #[default]
+    Inline,
+    SideBySide,
+}
+
+/// Origin of the file diff currently displayed in the center Diff Viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffSource {
+    WorktreeUnstaged,
+    WorktreeStaged,
+    Commit(CommitOid),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,8 +4,8 @@ use std::sync::atomic::AtomicBool;
 
 use crate::error::CoreResult;
 use crate::model::{
-    BranchRef, CommitOid, CommitPage, CommitPageRequest, CommitRequest, FileDiff, PullStrategy,
-    PushMode, RemoteInfo, RepositoryTab, StashEntry, WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest, DiffHunk,
+    FileDiff, PullStrategy, PushMode, RemoteInfo, RepositoryTab, StashEntry, WorktreeStatus,
 };
 use crate::security::{RedactedSecret, SecurityFinding};
 
@@ -41,16 +41,26 @@ pub trait GitReadPort: Send + Sync {
         file_path: &Path,
         staged: bool,
     ) -> CoreResult<FileDiff>;
+    fn read_commit_files(&self, repo_path: &Path, oid: &CommitOid) -> CoreResult<Vec<ChangedFile>>;
+    fn read_commit_file_diff(
+        &self,
+        repo_path: &Path,
+        oid: &CommitOid,
+        file_path: &Path,
+    ) -> CoreResult<FileDiff>;
     fn list_stashes(&self, repo_path: &Path) -> CoreResult<Vec<StashEntry>>;
 }
 
-/// Whole-file staging and local commit operations (Phase 1 scope).
+/// Whole-file and hunk-level staging and local commit operations.
 pub trait GitStagingPort: Send + Sync {
     fn stage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
     fn stage_all(&self, repo_path: &Path) -> CoreResult<()>;
     fn unstage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
     fn unstage_all(&self, repo_path: &Path) -> CoreResult<()>;
     fn discard_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+    fn stage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
+    fn unstage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
+    fn discard_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
     fn create_commit(&self, repo_path: &Path, request: &CommitRequest) -> CoreResult<CommitOid>;
 }
 

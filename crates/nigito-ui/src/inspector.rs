@@ -5,7 +5,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{ChangedFile, FileChangeStatus, FileListViewMode};
+use nigito_core::{ChangedFile, DiffSource, FileChangeStatus, FileListViewMode};
 use nigito_session::{FileTreeRow, TabSession, build_file_tree_rows};
 
 use crate::shell::NiGiToShell;
@@ -143,10 +143,15 @@ fn render_file_section(
     match session.file_view_mode {
         FileListViewMode::Path => {
             for (idx, file) in files.iter().enumerate() {
+                let expected_source = if staged {
+                    DiffSource::WorktreeStaged
+                } else {
+                    DiffSource::WorktreeUnstaged
+                };
                 let is_selected = session
                     .selected_diff_target
                     .as_ref()
-                    .is_some_and(|(p, s)| p == &file.path && *s == staged);
+                    .is_some_and(|(p, s)| p == &file.path && *s == expected_source);
                 list = list.child(render_file_row(
                     id_prefix,
                     idx,
@@ -162,6 +167,11 @@ fn render_file_section(
         }
         FileListViewMode::Tree => {
             let tree_rows = build_file_tree_rows(files);
+            let expected_source = if staged {
+                DiffSource::WorktreeStaged
+            } else {
+                DiffSource::WorktreeUnstaged
+            };
             for (idx, row) in tree_rows.into_iter().enumerate() {
                 match row {
                     FileTreeRow::Folder { depth, name } => {
@@ -182,7 +192,7 @@ fn render_file_section(
                         let is_selected = session
                             .selected_diff_target
                             .as_ref()
-                            .is_some_and(|(p, s)| p == &entry.path && *s == staged);
+                            .is_some_and(|(p, s)| p == &entry.path && *s == expected_source);
                         list = list.child(render_file_row(
                             id_prefix,
                             idx,
@@ -328,6 +338,89 @@ pub fn render_inspector_panel(
                     ),
             )
             .child(refs_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .overflow_hidden()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(format!(
+                                "CHANGED FILES ({})",
+                                session.selected_commit_files.len()
+                            )),
+                    )
+                    .child({
+                        let mut file_list = div()
+                            .id("commit-changed-files-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap_0p5()
+                            .overflow_y_scroll();
+
+                        if session.selected_commit_files.is_empty() {
+                            file_list = file_list.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("No file changes in this commit."),
+                            );
+                        } else {
+                            for (idx, file) in session.selected_commit_files.iter().enumerate() {
+                                let (badge, color) = status_badge(file.status, theme);
+                                let path = file.path.clone();
+                                let is_active = session
+                                    .selected_diff_target
+                                    .as_ref()
+                                    .is_some_and(|(p, s)| {
+                                        p == &file.path && matches!(s, DiffSource::Commit(_))
+                                    });
+
+                                file_list = file_list.child(
+                                    div()
+                                        .id(("commit-file-row", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(if is_active {
+                                            theme.bg_active
+                                        } else {
+                                            theme.bg_panel
+                                        })
+                                        .hover(move |s| s.bg(theme.bg_hover))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.select_commit_diff_file(path.clone(), cx);
+                                        }))
+                                        .child(div().w(px(14.0)).text_color(color).child(badge))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(theme.text_primary)
+                                                .child(file.path.display().to_string()),
+                                        ),
+                                );
+                            }
+                        }
+
+                        file_list
+                    }),
+            )
             .into_any_element();
     }
 
