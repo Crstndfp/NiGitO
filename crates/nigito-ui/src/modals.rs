@@ -4,6 +4,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::{CommitOid, PullStrategy, PushMode, RemoteTransport, ResetMode};
+use nigito_session::{build_palette_commands, filter_palette_commands};
 use zeroize::Zeroizing;
 
 use crate::shell::NiGiToShell;
@@ -70,6 +71,10 @@ pub enum ActiveModal {
         base_branch: String,
         draft: bool,
         active_field: u8,
+    },
+    CommandPalette {
+        query: String,
+        selected_index: usize,
     },
 }
 
@@ -1694,13 +1699,152 @@ pub fn render_active_modal(
                 )
                 .into_any_element()
         }
+
+        ActiveModal::CommandPalette {
+            query,
+            selected_index,
+        } => {
+            let all_commands = build_palette_commands(shell.workspace());
+            let filtered = filter_palette_commands(&all_commands, query);
+            let clamped_selected = if filtered.is_empty() {
+                0
+            } else {
+                (*selected_index).min(filtered.len() - 1)
+            };
+
+            let mut list = div()
+                .id("command-palette-list")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .max_h(px(320.0))
+                .overflow_y_scroll();
+
+            if filtered.is_empty() {
+                list = list.child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("No matching commands."),
+                );
+            } else {
+                for (idx, cmd) in filtered.into_iter().enumerate() {
+                    let is_selected = idx == clamped_selected;
+                    let action = cmd.action.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-cmd-row", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if is_selected {
+                                theme.accent_soft
+                            } else {
+                                theme.bg_canvas
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.accent_primary
+                            } else {
+                                theme.bg_canvas
+                            })
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.execute_palette_action(action.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.bg_elevated)
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child(cmd.category),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(cmd.title.clone()),
+                                    ),
+                            )
+                            .when_some(cmd.shortcut, |el, shortcut| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.bg_elevated)
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .child(shortcut),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child("Command Palette"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("↑/↓ navigate · Enter run · Esc close"),
+                        ),
+                )
+                .child(render_input_box(
+                    "command-palette-input",
+                    "TYPE A COMMAND, BRANCH, OR TAB NAME",
+                    query.clone(),
+                    "e.g. fetch, pull, branch, theme, github, ssh...",
+                    query.is_empty(),
+                    true,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(list)
+                .into_any_element()
+        }
     };
 
     div()
         .id("modal-backdrop")
         .track_focus(&focus)
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
-            this.handle_modal_key(event, cx);
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.handle_modal_key(event, window, cx);
         }))
         .flex()
         .items_center()

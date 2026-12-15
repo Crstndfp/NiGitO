@@ -15,7 +15,10 @@ use nigito_core::{
 };
 use nigito_git::{GitHubProvider, checkout_github_pr};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
-use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
+use nigito_session::{
+    CommandAction, JsonFileSettingsStore, SettingsStore, WorkspaceManager, build_palette_commands,
+    filter_palette_commands,
+};
 use zeroize::Zeroizing;
 
 use crate::context_menu::{CommitContextMenu, render_commit_context_menu};
@@ -53,6 +56,8 @@ pub struct NiGiToShell {
     summary_focus: FocusHandle,
     description_focus: FocusHandle,
     modal_focus: FocusHandle,
+    commit_search_focus: FocusHandle,
+    root_focus: FocusHandle,
 }
 
 impl NiGiToShell {
@@ -94,6 +99,8 @@ impl NiGiToShell {
             summary_focus: cx.focus_handle(),
             description_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
+            commit_search_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
         }
     }
 
@@ -130,6 +137,11 @@ impl NiGiToShell {
     #[must_use]
     pub fn modal_focus_handle(&self) -> FocusHandle {
         self.modal_focus.clone()
+    }
+
+    #[must_use]
+    pub fn commit_search_focus_handle(&self) -> FocusHandle {
+        self.commit_search_focus.clone()
     }
 
     fn persist_settings(&self) {
@@ -749,13 +761,25 @@ impl NiGiToShell {
                 1 => title.push_str(text),
                 _ => body.push_str(text),
             },
+            ActiveModal::CommandPalette {
+                query,
+                selected_index,
+            } => {
+                query.push_str(text);
+                *selected_index = 0;
+            }
             ActiveModal::SshHostKeyPrompt { .. }
             | ActiveModal::ConfirmHardReset { .. }
             | ActiveModal::BranchDropAction { .. } => {}
         }
     }
 
-    pub fn handle_modal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub fn handle_modal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.close_modal(cx);
@@ -764,6 +788,32 @@ impl NiGiToShell {
         if event.keystroke.modifiers.control && key == "v" {
             self.paste_into_modal_field(cx);
             return;
+        }
+        if let Some(ActiveModal::CommandPalette {
+            query,
+            selected_index,
+        }) = self.active_modal.as_mut()
+        {
+            if key == "up" || key == "down" {
+                let q = query.clone();
+                let all = build_palette_commands(&self.workspace);
+                let count = filter_palette_commands(&all, &q).len();
+                if count > 0 {
+                    if let Some(ActiveModal::CommandPalette { selected_index, .. }) =
+                        self.active_modal.as_mut()
+                    {
+                        let cur = (*selected_index).min(count - 1);
+                        *selected_index = if key == "down" {
+                            (cur + 1) % count
+                        } else {
+                            (cur + count - 1) % count
+                        };
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            let _ = selected_index;
         }
         if key == "tab" {
             if let Some(modal) = self.active_modal.as_mut() {
@@ -883,6 +933,13 @@ impl NiGiToShell {
                             body.pop();
                         }
                     },
+                    ActiveModal::CommandPalette {
+                        query,
+                        selected_index,
+                    } => {
+                        query.pop();
+                        *selected_index = 0;
+                    }
                     ActiveModal::SshHostKeyPrompt { .. }
                     | ActiveModal::ConfirmHardReset { .. }
                     | ActiveModal::BranchDropAction { .. } => {}
@@ -904,6 +961,17 @@ impl NiGiToShell {
                 }
                 Some(ActiveModal::SshKeys { .. }) => self.submit_generate_ssh_key(cx),
                 Some(ActiveModal::CreatePullRequest { .. }) => self.submit_create_pr_modal(cx),
+                Some(ActiveModal::CommandPalette {
+                    ref query,
+                    selected_index,
+                }) => {
+                    let all = build_palette_commands(&self.workspace);
+                    let filtered = filter_palette_commands(&all, query);
+                    if let Some(cmd) = filtered.get(selected_index.min(filtered.len().saturating_sub(1))) {
+                        let action = cmd.action.clone();
+                        self.execute_palette_action(action, window, cx);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2095,6 +2163,156 @@ impl NiGiToShell {
         .detach();
     }
 
+    // --- Hito 3.1: Global Shortcuts, Command Palette (Ctrl+K) & DAG Commit Search (Ctrl+F) ---
+
+    pub fn handle_global_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
+            self.open_command_palette(window, cx);
+        } else if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+            self.open_commit_search(window, cx);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.active_modal = Some(ActiveModal::CommandPalette {
+            query: String::new(),
+            selected_index: 0,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn execute_palette_action(
+        &mut self,
+        action: CommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        match action {
+            CommandAction::Fetch => self.trigger_fetch(cx),
+            CommandAction::Pull => self.trigger_pull(cx),
+            CommandAction::Push => self.trigger_push(cx),
+            CommandAction::RefreshRepo => self.refresh_active_repo(cx),
+            CommandAction::Undo => self.trigger_undo(cx),
+            CommandAction::Redo => self.trigger_redo(cx),
+            CommandAction::StashPush => self.trigger_stash_push(cx),
+            CommandAction::StashPopLatest => self.trigger_stash_pop(0, cx),
+            CommandAction::OpenCreateBranch => self.open_create_branch_modal(window, cx),
+            CommandAction::OpenRemotes => self.open_remotes_modal(window, cx),
+            CommandAction::OpenGitHubWorkspace => self.open_github_workspace_modal(window, cx),
+            CommandAction::OpenSshKeys => self.open_ssh_keys_modal(window, cx),
+            CommandAction::OpenPatVault => self.open_pat_modal(None, window, cx),
+            CommandAction::OpenCloneRepo => self.open_clone_modal(window, cx),
+            CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
+            CommandAction::ToggleTheme => self.toggle_theme(cx),
+            CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
+            CommandAction::RefreshPullRequests => self.trigger_refresh_pull_requests(cx),
+            CommandAction::OpenCreatePullRequest => self.open_create_pr_modal(window, cx),
+            CommandAction::SwitchTab(idx) => self.select_tab(idx, cx),
+            CommandAction::CheckoutBranch(name) => self.checkout_branch(&name, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn open_commit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.clear_inline_diff();
+            session.commit_search_open = true;
+            self.commit_search_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_commit_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.clear_commit_search();
+            cx.notify();
+        }
+    }
+
+    pub fn step_commit_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let next_idx = self
+            .workspace
+            .active_tab_mut()
+            .and_then(|s| s.step_commit_search(forward));
+        if let Some(commit_idx) = next_idx {
+            self.workspace.select_commit_active(commit_idx);
+            self.graph_scroll_handle
+                .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    pub fn handle_commit_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close_commit_search(cx);
+            return;
+        }
+        if key == "enter" {
+            let forward = !event.keystroke.modifiers.shift;
+            self.step_commit_search(forward, cx);
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "v" {
+            if let Some(clip) = Self::read_clipboard_line(cx) {
+                let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                    let mut next_q = s.commit_search_query.clone();
+                    next_q.push_str(&clip);
+                    s.update_commit_search(next_q)
+                });
+                if let Some(commit_idx) = first_match {
+                    self.workspace.select_commit_active(commit_idx);
+                    self.graph_scroll_handle
+                        .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if key == "backspace" {
+            let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                let mut next_q = s.commit_search_query.clone();
+                next_q.pop();
+                s.update_commit_search(next_q)
+            });
+            if let Some(commit_idx) = first_match {
+                self.workspace.select_commit_active(commit_idx);
+                self.graph_scroll_handle
+                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            }
+            cx.notify();
+            return;
+        }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                let mut next_q = s.commit_search_query.clone();
+                next_q.push_str(text);
+                s.update_commit_search(next_q)
+            });
+            if let Some(commit_idx) = first_match {
+                self.workspace.select_commit_active(commit_idx);
+                self.graph_scroll_handle
+                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            }
+            cx.notify();
+        }
+    }
+
     fn spawn_remote_job<F>(&mut self, label: String, is_push: bool, work: F, cx: &mut Context<Self>)
     where
         F: FnOnce(
@@ -2406,6 +2624,11 @@ impl Render for NiGiToShell {
         let win_size = window.viewport_size();
 
         let mut root = div()
+            .id("nigito-shell-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_global_key(event, window, cx);
+            }))
             .relative()
             .flex()
             .flex_col()

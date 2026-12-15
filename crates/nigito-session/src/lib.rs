@@ -3,6 +3,7 @@
 //! Multi-tab repository session lifecycle, workspace persistence,
 //! paginated commit graph caching, staging/diff state, remotes, stashes, and Undo/Redo orchestration.
 
+pub mod commands;
 pub mod diff_layout;
 pub mod settings;
 pub mod tree_view;
@@ -27,6 +28,9 @@ use nigito_git::{
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
 use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore, SshKeyManager};
 
+pub use commands::{
+    CommandAction, PaletteCommand, build_palette_commands, filter_palette_commands,
+};
 pub use diff_layout::{
     InlineDiffRow, SideBySideCell, SideBySideRow, build_inline_rows, build_side_by_side_rows,
     diff_line_stats,
@@ -75,6 +79,10 @@ pub struct TabSession {
     pub stashes_expanded: bool,
     pub prs_expanded: bool,
     pub refs_filter: String,
+    pub commit_search_open: bool,
+    pub commit_search_query: String,
+    pub commit_search_matches: Vec<usize>,
+    pub commit_search_cursor: Option<usize>,
     pub graph_error: Option<String>,
 }
 
@@ -114,6 +122,10 @@ impl TabSession {
             stashes_expanded: true,
             prs_expanded: true,
             refs_filter: String::new(),
+            commit_search_open: false,
+            commit_search_query: String::new(),
+            commit_search_matches: Vec::new(),
+            commit_search_cursor: None,
             graph_error: None,
         }
     }
@@ -259,6 +271,9 @@ impl TabSession {
                 self.commits.extend(page.commits);
                 self.graph_rows.extend(new_rows);
                 self.has_more_commits = page.has_more;
+                if !self.commit_search_query.trim().is_empty() {
+                    self.recompute_commit_search_matches();
+                }
                 added
             }
             Err(err) => {
@@ -358,6 +373,74 @@ impl TabSession {
     pub fn selected_pull_request(&self) -> Option<&PullRequestSummary> {
         let number = self.selected_pr_number?;
         self.pull_requests.iter().find(|pr| pr.number == number)
+    }
+
+    /// Updates the DAG commit search query and returns the first matching commit index (if any).
+    pub fn update_commit_search(&mut self, query: String) -> Option<usize> {
+        self.commit_search_query = query;
+        self.recompute_commit_search_matches();
+        self.commit_search_cursor
+            .and_then(|c| self.commit_search_matches.get(c).copied())
+    }
+
+    /// Recomputes matching commit indices against `subject`, `author.name`, `author.email`, and `oid`.
+    pub fn recompute_commit_search_matches(&mut self) {
+        let needle = self.commit_search_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            self.commit_search_matches.clear();
+            self.commit_search_cursor = None;
+            return;
+        }
+        self.commit_search_matches = self
+            .commits
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, commit)| {
+                let matches = commit.subject.to_ascii_lowercase().contains(&needle)
+                    || commit.author.name.to_ascii_lowercase().contains(&needle)
+                    || commit.author.email.to_ascii_lowercase().contains(&needle)
+                    || commit.oid.as_str().to_ascii_lowercase().starts_with(&needle);
+                matches.then_some(idx)
+            })
+            .collect();
+
+        if self.commit_search_matches.is_empty() {
+            self.commit_search_cursor = None;
+        } else {
+            let next_cursor = self
+                .commit_search_cursor
+                .map(|c| c.min(self.commit_search_matches.len() - 1))
+                .unwrap_or(0);
+            self.commit_search_cursor = Some(next_cursor);
+        }
+    }
+
+    /// Steps forward (`forward = true`) or backward (`forward = false`) through commit search matches.
+    pub fn step_commit_search(&mut self, forward: bool) -> Option<usize> {
+        let len = self.commit_search_matches.len();
+        if len == 0 {
+            self.commit_search_cursor = None;
+            return None;
+        }
+        let next = match self.commit_search_cursor {
+            Some(cur) if forward => (cur + 1) % len,
+            Some(cur) => (cur + len - 1) % len,
+            None => 0,
+        };
+        self.commit_search_cursor = Some(next);
+        self.commit_search_matches.get(next).copied()
+    }
+
+    pub fn clear_commit_search(&mut self) {
+        self.commit_search_open = false;
+        self.commit_search_query.clear();
+        self.commit_search_matches.clear();
+        self.commit_search_cursor = None;
+    }
+
+    #[must_use]
+    pub fn is_commit_search_match(&self, commit_idx: usize) -> bool {
+        self.commit_search_matches.binary_search(&commit_idx).is_ok()
     }
 }
 
@@ -1522,5 +1605,70 @@ mod tests {
                 .and_then(TabSession::selected_pull_request)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn searches_and_steps_through_dag_commits_by_subject_author_and_sha() {
+        let commits = vec![
+            CommitSummary {
+                oid: oid(101),
+                parents: vec![oid(100)],
+                subject: "feat: add command palette".to_string(),
+                body_preview: None,
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@nigito.dev".to_string(),
+                    timestamp_unix: 1_700_000_101,
+                },
+            },
+            CommitSummary {
+                oid: oid(100),
+                parents: vec![oid(99)],
+                subject: "fix: graph lane wrap".to_string(),
+                body_preview: None,
+                author: Signature {
+                    name: "Bob".to_string(),
+                    email: "bob@nigito.dev".to_string(),
+                    timestamp_unix: 1_700_000_100,
+                },
+            },
+            CommitSummary {
+                oid: oid(99),
+                parents: vec![],
+                subject: "feat: initial palette icons".to_string(),
+                body_preview: None,
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@nigito.dev".to_string(),
+                    timestamp_unix: 1_700_000_099,
+                },
+            },
+        ];
+
+        let reader = StubGitReader {
+            commits,
+            refs: Vec::new(),
+        };
+        let mut session = TabSession::new(sample_tab("SearchRepo"), Vec::new());
+        session.load_initial(&reader, 10);
+
+        let first = session.update_commit_search("palette".to_string());
+        assert_eq!(first, Some(0));
+        assert_eq!(session.commit_search_matches, vec![0, 2]);
+        assert!(session.is_commit_search_match(0));
+        assert!(!session.is_commit_search_match(1));
+        assert!(session.is_commit_search_match(2));
+
+        assert_eq!(session.step_commit_search(true), Some(2));
+        assert_eq!(session.step_commit_search(true), Some(0));
+        assert_eq!(session.step_commit_search(false), Some(2));
+
+        // Search by author name
+        assert_eq!(session.update_commit_search("bob".to_string()), Some(1));
+        assert_eq!(session.commit_search_matches, vec![1]);
+
+        session.clear_commit_search();
+        assert!(session.commit_search_matches.is_empty());
+        assert_eq!(session.commit_search_cursor, None);
     }
 }
