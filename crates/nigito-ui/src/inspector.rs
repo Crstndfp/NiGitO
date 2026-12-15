@@ -5,7 +5,10 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{ChangedFile, DiffSource, FileChangeStatus, FileListViewMode};
+use nigito_core::{
+    ChangedFile, DiffSource, FileChangeStatus, FileListViewMode, PullRequestMergeMethod,
+    PullRequestState,
+};
 use nigito_session::{FileTreeRow, TabSession, build_file_tree_rows};
 
 use crate::shell::NiGiToShell;
@@ -223,6 +226,272 @@ pub fn render_inspector_panel(
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
+    if let Some(pr) = session.selected_pull_request() {
+        let pr_number = pr.number;
+        let pr_url = pr.html_url.clone();
+        let (state_label, state_color) = if pr.is_draft {
+            ("Draft", theme.text_muted)
+        } else {
+            match pr.state {
+                PullRequestState::Open => ("Open", theme.git_added),
+                PullRequestState::Merged => ("Merged", theme.accent_primary),
+                PullRequestState::Closed => ("Closed", theme.git_deleted),
+            }
+        };
+        let body_text = pr
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("No pull request description provided.")
+            .to_string();
+
+        return div()
+            .flex()
+            .flex_col()
+            .w(px(356.0))
+            .h_full()
+            .p_3()
+            .gap_3()
+            .bg(theme.bg_panel)
+            .border_l_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!("PULL REQUEST #{pr_number}")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.bg_elevated)
+                                    .text_xs()
+                                    .text_color(state_color)
+                                    .child(state_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pr-back-wip-btn")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.bg_elevated)
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.select_wip(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(pr.title.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme.bg_canvas)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(theme.text_primary)
+                            .child(format!("{} → {}", pr.head_branch, pr.base_branch)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(format!("Author: @{}", pr.author)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("pr-body-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(theme.bg_canvas)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(body_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("pr-checkout-btn")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(theme.accent_primary)
+                                    .text_xs()
+                                    .text_color(theme.accent_text_on_solid)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.trigger_checkout_pr(pr_number, cx);
+                                    }))
+                                    .child("Checkout PR Locally"),
+                            )
+                            .child(
+                                div()
+                                    .id("pr-copy-url-btn")
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(theme.bg_elevated)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(move |s| s.bg(theme.bg_hover))
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.copy_text_to_clipboard(
+                                            pr_url.clone(),
+                                            "Copied Pull Request URL to clipboard",
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Copy URL"),
+                            ),
+                    )
+                    .when(pr.state == PullRequestState::Open && !pr.is_draft, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("pr-merge-squash-btn")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(theme.git_added)
+                                        .hover(move |s| s.bg(theme.bg_hover))
+                                        .text_xs()
+                                        .text_color(theme.git_added)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_merge_pr(
+                                                pr_number,
+                                                PullRequestMergeMethod::Squash,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Squash"),
+                                )
+                                .child(
+                                    div()
+                                        .id("pr-merge-commit-btn")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(move |s| s.bg(theme.bg_hover))
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_merge_pr(
+                                                pr_number,
+                                                PullRequestMergeMethod::Merge,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Merge"),
+                                )
+                                .child(
+                                    div()
+                                        .id("pr-merge-rebase-btn")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.bg_elevated)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(move |s| s.bg(theme.bg_hover))
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_merge_pr(
+                                                pr_number,
+                                                PullRequestMergeMethod::Rebase,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Rebase"),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element();
+    }
+
     if let Some(commit) = session.selected_commit() {
         let refs_on_commit = session
             .refs_by_commit

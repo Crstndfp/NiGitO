@@ -6,6 +6,7 @@
 
 pub mod command;
 pub mod diff;
+pub mod github;
 pub mod history;
 pub mod reader;
 pub mod remote;
@@ -15,6 +16,8 @@ pub mod stash;
 use std::path::Path;
 
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
+
+pub use github::{GitHubProvider, checkout_github_pr, parse_github_owner_repo};
 
 pub use history::{
     SanitizedGitHistory, checkout_branch, create_and_checkout_branch, execute_redo_on_repo,

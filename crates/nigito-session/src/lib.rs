@@ -14,15 +14,15 @@ use std::sync::Arc;
 use nigito_core::{
     BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult,
     DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitHistoryPort, GitReadPort,
-    GitRemotePort, GitStagingPort, GitStashPort, InProgressOperation, PullStrategy, PushMode,
-    RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab, ResetMode,
-    SecretStore, SecurityFinding, SshKeyInfo, StashEntry, ThemeMode, UndoActionKind, UndoEntry,
-    UndoLedger, WorktreeStatus,
+    GitRemotePort, GitStagingPort, GitStashPort, HostedRepo, InProgressOperation,
+    PullRequestSummary, PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId,
+    RepoSecurityAuditor, RepositoryTab, ResetMode, SecretStore, SecurityFinding, SshKeyInfo,
+    StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
 };
 use nigito_git::{
     GixGitReader, SanitizedGitHistory, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash,
     checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
-    validate_local_git_repository,
+    parse_github_owner_repo, validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
 use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore, SshKeyManager};
@@ -50,6 +50,8 @@ pub struct TabSession {
     pub refs: Vec<BranchRef>,
     pub remotes: Vec<RemoteInfo>,
     pub stashes: Vec<StashEntry>,
+    pub pull_requests: Vec<PullRequestSummary>,
+    pub selected_pr_number: Option<u64>,
     pub refs_by_commit: HashMap<CommitOid, Vec<BranchRef>>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
@@ -71,6 +73,7 @@ pub struct TabSession {
     pub remote_expanded: bool,
     pub tags_expanded: bool,
     pub stashes_expanded: bool,
+    pub prs_expanded: bool,
     pub refs_filter: String,
     pub graph_error: Option<String>,
 }
@@ -88,6 +91,8 @@ impl TabSession {
             refs: Vec::new(),
             remotes: Vec::new(),
             stashes: Vec::new(),
+            pull_requests: Vec::new(),
+            selected_pr_number: None,
             refs_by_commit: HashMap::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
@@ -107,6 +112,7 @@ impl TabSession {
             remote_expanded: true,
             tags_expanded: false,
             stashes_expanded: true,
+            prs_expanded: true,
             refs_filter: String::new(),
             graph_error: None,
         }
@@ -333,6 +339,26 @@ impl TabSession {
             self.remotes.first().map(|r| r.name.clone())
         }
     }
+
+    /// Resolves `(owner, repo)` if any configured remote points to `github.com` (preferring `origin`).
+    #[must_use]
+    pub fn github_owner_repo(&self) -> Option<(String, String)> {
+        if let Some(origin) = self.remotes.iter().find(|r| r.name == "origin")
+            && let Some(parsed) = parse_github_owner_repo(&origin.fetch_url)
+        {
+            return Some(parsed);
+        }
+        self.remotes
+            .iter()
+            .find_map(|r| parse_github_owner_repo(&r.fetch_url))
+    }
+
+    /// Returns the currently selected pull request in this tab, if still present.
+    #[must_use]
+    pub fn selected_pull_request(&self) -> Option<&PullRequestSummary> {
+        let number = self.selected_pr_number?;
+        self.pull_requests.iter().find(|pr| pr.number == number)
+    }
 }
 
 /// Manages open repository tabs, OS secret vault, MRU recent repositories, and workspace preferences.
@@ -346,6 +372,7 @@ pub struct WorkspaceManager {
     ssh_key_manager: SshKeyManager,
     default_ssh_key: Option<PathBuf>,
     repo_ssh_keys: HashMap<PathBuf, PathBuf>,
+    github_workspace_repos: Vec<HostedRepo>,
 }
 
 impl Default for WorkspaceManager {
@@ -366,6 +393,36 @@ impl WorkspaceManager {
             ssh_key_manager: SshKeyManager::for_default_locations(),
             default_ssh_key: None,
             repo_ssh_keys: HashMap::new(),
+            github_workspace_repos: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn github_workspace_repos(&self) -> &[HostedRepo] {
+        &self.github_workspace_repos
+    }
+
+    pub fn set_github_workspace_repos(&mut self, repos: Vec<HostedRepo>) {
+        self.github_workspace_repos = repos;
+    }
+
+    /// Retrieves the stored GitHub Personal Access Token from the OS keyring, if any.
+    pub fn github_pat(&self) -> CoreResult<Option<RedactedSecret>> {
+        Ok(self
+            .secret_store
+            .retrieve_host_credentials("github.com")?
+            .map(|(_, secret)| secret))
+    }
+
+    /// Updates cached pull requests for the active tab, clearing selection if the selected PR disappeared.
+    pub fn set_active_pull_requests(&mut self, prs: Vec<PullRequestSummary>) {
+        if let Some(session) = self.active_tab_mut() {
+            session.pull_requests = prs;
+            if let Some(sel) = session.selected_pr_number
+                && !session.pull_requests.iter().any(|pr| pr.number == sel)
+            {
+                session.selected_pr_number = None;
+            }
         }
     }
 
@@ -1405,5 +1462,65 @@ mod tests {
         session.refs_filter = "origin".to_string();
         assert_eq!(session.filtered_refs(RefScope::Local).len(), 0);
         assert_eq!(session.filtered_refs(RefScope::Remote).len(), 1);
+    }
+
+    #[test]
+    fn detects_github_owner_repo_and_tracks_selected_pull_request() {
+        let mut manager = WorkspaceManager::new();
+        manager.push_tab(sample_tab("NiGiTo"));
+
+        {
+            let session = manager.active_tab_mut().expect("active tab");
+            session.remotes = vec![
+                RemoteInfo {
+                    name: "upstream".to_string(),
+                    fetch_url: "https://github.com/org-a/upstream-repo.git".to_string(),
+                    push_url: Some("https://github.com/org-a/upstream-repo.git".to_string()),
+                    transport: nigito_core::RemoteTransport::Https,
+                    health_warning: None,
+                },
+                RemoteInfo {
+                    name: "origin".to_string(),
+                    fetch_url: "git@github.com:cflores/NiGiTo.git".to_string(),
+                    push_url: Some("git@github.com:cflores/NiGiTo.git".to_string()),
+                    transport: nigito_core::RemoteTransport::Ssh,
+                    health_warning: None,
+                },
+            ];
+            assert_eq!(
+                session.github_owner_repo(),
+                Some(("cflores".to_string(), "NiGiTo".to_string()))
+            );
+            session.selected_pr_number = Some(42);
+        }
+
+        let pr = PullRequestSummary {
+            number: 42,
+            title: "Add GitHub Workspace sync".to_string(),
+            body: Some("Implements HostingProviderPort".to_string()),
+            state: nigito_core::PullRequestState::Open,
+            is_draft: false,
+            author: "cflores".to_string(),
+            head_branch: "feature/002-phase2-core".to_string(),
+            base_branch: "develop".to_string(),
+            html_url: "https://github.com/cflores/NiGiTo/pull/42".to_string(),
+        };
+        manager.set_active_pull_requests(vec![pr]);
+        assert_eq!(
+            manager
+                .active_tab()
+                .and_then(TabSession::selected_pull_request)
+                .map(|p| p.number),
+            Some(42)
+        );
+
+        // Clearing PR list automatically clears stale selection.
+        manager.set_active_pull_requests(Vec::new());
+        assert!(
+            manager
+                .active_tab()
+                .and_then(TabSession::selected_pull_request)
+                .is_none()
+        );
     }
 }

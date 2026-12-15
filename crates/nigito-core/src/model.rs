@@ -329,6 +329,58 @@ pub struct SshKeyInfo {
     pub has_stored_passphrase: bool,
 }
 
+/// Remote repository discovered via a `HostingProviderPort` (GitHub, Azure DevOps, GitLab).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedRepo {
+    pub full_name: String,
+    pub name: String,
+    pub owner: String,
+    pub description: Option<String>,
+    pub default_branch: String,
+    pub ssh_url: String,
+    pub https_url: String,
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PullRequestState {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// Provider-agnostic Pull Request summary displayed in the sidebar and inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestSummary {
+    pub number: u64,
+    pub title: String,
+    pub body: Option<String>,
+    pub state: PullRequestState,
+    pub author: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub is_draft: bool,
+    pub html_url: String,
+}
+
+/// Input payload for creating a new Pull Request on a remote hosting provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePullRequestInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: bool,
+}
+
+/// Merge strategy when merging a Pull Request via a hosting provider API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PullRequestMergeMethod {
+    Squash,
+    Merge,
+    Rebase,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

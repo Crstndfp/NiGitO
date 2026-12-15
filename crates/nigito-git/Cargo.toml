@@ -8,3 +8,5 @@ license.workspace = true
 gix.workspace = true
 nigito-core.workspace = true
 nigito-security.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -4,9 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use crate::error::CoreResult;
 use crate::model::{
-    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest, DiffHunk,
-    FileDiff, InProgressOperation, PullStrategy, PushMode, RemoteInfo, RepositoryTab, ResetMode,
-    StashEntry, WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest,
+    CreatePullRequestInput, DiffHunk, FileDiff, HostedRepo, InProgressOperation, PullRequestMergeMethod,
+    PullRequestSummary, PullStrategy, PushMode, RemoteInfo, RepositoryTab, ResetMode, StashEntry,
+    WorktreeStatus,
 };
 use crate::security::{RedactedSecret, SecurityFinding};
 
@@ -161,8 +162,34 @@ pub trait RepoSecurityAuditor: Send + Sync {
     fn audit_repo_config(&self, repo_path: &Path) -> CoreResult<Vec<SecurityFinding>>;
 }
 
-/// Phase 2 extension port (OCP) for hosting providers (GitHub, Azure DevOps, GitLab).
-/// Defined upfront so future Workspace Sync & Pull Requests plug in without modifying Phase 1 crates.
+/// Provider-agnostic extension port (OCP) for hosting providers (GitHub, Azure DevOps, GitLab).
+/// Enables Workspace Sync & Pull Requests without coupling core or UI crates to a single vendor.
 pub trait HostingProviderPort: Send + Sync {
     fn provider_name(&self) -> &'static str;
+
+    fn list_workspace_repos(&self, token: &RedactedSecret) -> CoreResult<Vec<HostedRepo>>;
+
+    fn list_pull_requests(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+    ) -> CoreResult<Vec<PullRequestSummary>>;
+
+    fn create_pull_request(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+        input: &CreatePullRequestInput,
+    ) -> CoreResult<PullRequestSummary>;
+
+    fn merge_pull_request(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        method: PullRequestMergeMethod,
+    ) -> CoreResult<()>;
 }
