@@ -1,0 +1,16 @@
+[package]
+name = "nigito-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+nigito-core.workspace = true
+nigito-git.workspace = true
+nigito-graph.workspace = true
+nigito-security.workspace = true
+nigito-session.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

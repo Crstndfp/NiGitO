@@ -1,0 +1,13 @@
+[package]
+name = "nigito-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nigito-core.workspace = true
+nigito-graph.workspace = true
+nigito-git.workspace = true
+nigito-security.workspace = true
+serde.workspace = true
+serde_json.workspace = true

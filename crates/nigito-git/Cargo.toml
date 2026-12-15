@@ -1,0 +1,10 @@
+[package]
+name = "nigito-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gix.workspace = true
+nigito-core.workspace = true
+nigito-security.workspace = true

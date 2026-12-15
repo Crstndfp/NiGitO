@@ -1,0 +1,452 @@
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use nigito_core::RefScope;
+use nigito_session::TabSession;
+
+use crate::shell::NiGiToShell;
+use crate::theme::GpuiTheme;
+
+/// Renders the left Refs navigation sidebar with live filter, collapsible
+/// `LOCAL` (with quick checkout `↵`), `REMOTE`, `TAGS`, and `STASHES` (with `Pop` / `×`).
+pub fn render_refs_sidebar(
+    shell: &NiGiToShell,
+    session: &TabSession,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
+    let local_total = session.count_refs(RefScope::Local);
+    let remote_total = session.count_refs(RefScope::Remote);
+    let tags_total = session.count_refs(RefScope::Tag);
+    let stashes_total = session.stashes.len();
+
+    let local_refs = session.filtered_refs(RefScope::Local);
+    let remote_refs = session.filtered_refs(RefScope::Remote);
+    let tag_refs = session.filtered_refs(RefScope::Tag);
+
+    let filter_text = session.refs_filter.clone();
+    let filter_is_empty = filter_text.is_empty();
+    let filter_focus = shell.filter_focus_handle();
+
+    let mut sections = div()
+        .id("refs-sidebar-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap_3()
+        .overflow_y_scroll();
+
+    // LOCAL section
+    let mut local_block = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("toggle-local-refs")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.toggle_refs_section(RefScope::Local, cx);
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} LOCAL",
+                        if session.local_expanded { "▾" } else { "▸" }
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(local_total.to_string()),
+            ),
+    );
+
+    if session.local_expanded {
+        if local_refs.is_empty() {
+            local_block = local_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No local branches"),
+            );
+        } else {
+            for (idx, branch) in local_refs.into_iter().enumerate() {
+                let target = branch.target.clone();
+                let checkout_name = branch.name.clone();
+                let is_head = branch.is_head;
+                let label = if is_head {
+                    format!("● {}", branch.name)
+                } else {
+                    format!("  {}", branch.name)
+                };
+
+                local_block = local_block.child(
+                    div()
+                        .id(("local-ref", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if is_head {
+                            theme.accent_soft
+                        } else {
+                            theme.bg_sidebar
+                        })
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.jump_to_commit(&target, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(if is_head {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(label),
+                        )
+                        .when(!is_head, |el| {
+                            el.child(
+                                div()
+                                    .id(("checkout-local-ref", idx))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_color(theme.text_muted)
+                                    .hover(move |s| {
+                                        s.bg(theme.bg_elevated).text_color(theme.text_primary)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.checkout_branch(&checkout_name, cx);
+                                    }))
+                                    .child("↵"),
+                            )
+                        }),
+                );
+            }
+        }
+    }
+    sections = sections.child(local_block);
+
+    // REMOTE section
+    let mut remote_block = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("toggle-remote-refs")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.toggle_refs_section(RefScope::Remote, cx);
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if session.tab.has_remote_warning {
+                        theme.git_warning
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(format!(
+                        "{} REMOTE",
+                        if session.remote_expanded { "▾" } else { "▸" }
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(remote_total.to_string()),
+            ),
+    );
+
+    if session.remote_expanded {
+        if remote_refs.is_empty() {
+            remote_block = remote_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No remote branches"),
+            );
+        } else {
+            for (idx, branch) in remote_refs.into_iter().enumerate() {
+                let target = branch.target.clone();
+                remote_block = remote_block.child(
+                    div()
+                        .id(("remote-ref", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.jump_to_commit(&target, cx);
+                        }))
+                        .child(branch.name.clone()),
+                );
+            }
+        }
+    }
+    sections = sections.child(remote_block);
+
+    // TAGS section
+    if tags_total > 0 {
+        let mut tags_block = div().flex().flex_col().gap_0p5().child(
+            div()
+                .id("toggle-tag-refs")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_1p5()
+                .py_1()
+                .rounded_sm()
+                .hover(move |s| s.bg(theme.bg_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _win, cx| {
+                    this.toggle_refs_section(RefScope::Tag, cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(format!(
+                            "{} TAGS",
+                            if session.tags_expanded { "▾" } else { "▸" }
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(tags_total.to_string()),
+                ),
+        );
+
+        if session.tags_expanded {
+            for (idx, tag) in tag_refs.into_iter().enumerate() {
+                let target = tag.target.clone();
+                tags_block = tags_block.child(
+                    div()
+                        .id(("tag-ref", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.jump_to_commit(&target, cx);
+                        }))
+                        .child(format!("# {}", tag.name)),
+                );
+            }
+        }
+        sections = sections.child(tags_block);
+    }
+
+    // STASHES section
+    let mut stash_block = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("toggle-stashes-section")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.toggle_stashes_section(cx);
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} STASHES",
+                        if session.stashes_expanded { "▾" } else { "▸" }
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(stashes_total.to_string()),
+            ),
+    );
+
+    if session.stashes_expanded {
+        if session.stashes.is_empty() {
+            stash_block = stash_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No stashes"),
+            );
+        } else {
+            for (ui_idx, entry) in session.stashes.iter().enumerate() {
+                let stash_index = entry.index;
+                stash_block = stash_block.child(
+                    div()
+                        .id(("stash-row", ui_idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(theme.text_secondary)
+                                .child(format!("@{{{stash_index}}} {}", entry.message)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("stash-pop-btn", ui_idx))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme.bg_elevated)
+                                        .text_color(theme.git_added)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_stash_pop(stash_index, cx);
+                                        }))
+                                        .child("Pop"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("stash-drop-btn", ui_idx))
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_color(theme.text_muted)
+                                        .hover(move |s| s.text_color(theme.git_deleted))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.trigger_stash_drop(stash_index, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+        }
+    }
+    sections = sections.child(stash_block);
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(240.0))
+        .h_full()
+        .p_2p5()
+        .gap_2p5()
+        .bg(theme.bg_sidebar)
+        .border_r_1()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .id("refs-filter-box")
+                .track_focus(&filter_focus)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_xs()
+                .cursor_text()
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.focus_refs_filter(window, cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
+                    this.handle_refs_filter_key(event, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(if filter_is_empty {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(if filter_is_empty {
+                            "Filter branches (click & type)".to_string()
+                        } else {
+                            filter_text
+                        }),
+                )
+                .when(!filter_is_empty, |el| {
+                    el.child(
+                        div()
+                            .id("clear-refs-filter")
+                            .px_1()
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.text_color(theme.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.clear_refs_filter(cx);
+                            }))
+                            .child("×"),
+                    )
+                }),
+        )
+        .child(sections)
+}

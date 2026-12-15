@@ -1,0 +1,753 @@
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use nigito_core::{PullStrategy, PushMode, RemoteTransport};
+use zeroize::Zeroizing;
+
+use crate::shell::NiGiToShell;
+use crate::theme::GpuiTheme;
+
+/// Modal dialogs rendered in the Linear/Zed workspace overlay.
+#[derive(Debug, Clone)]
+pub enum ActiveModal {
+    Clone {
+        url: String,
+        destination: String,
+        active_field: u8,
+    },
+    CreateBranch {
+        name: String,
+    },
+    Remotes {
+        new_name: String,
+        new_url: String,
+        active_field: u8,
+    },
+    PatCredentials {
+        host: String,
+        username: String,
+        token: Zeroizing<String>,
+        active_field: u8,
+    },
+    SshHostKeyPrompt {
+        host: String,
+        detail: String,
+    },
+}
+
+fn render_input_box(
+    id: &'static str,
+    label: &'static str,
+    value_display: String,
+    placeholder: &'static str,
+    is_empty: bool,
+    is_focused: bool,
+    field_idx: u8,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(theme.text_muted).child(label))
+                .child(
+                    div()
+                        .id((id, 99usize))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.bg_elevated)
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            cx.stop_propagation();
+                            this.select_modal_field(field_idx, window, cx);
+                            this.paste_into_modal_field(cx);
+                        }))
+                        .child("Paste"),
+                ),
+        )
+        .child(
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(if is_focused {
+                    theme.accent_primary
+                } else {
+                    theme.border_subtle
+                })
+                .text_xs()
+                .text_color(if is_empty {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .cursor_text()
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.select_modal_field(field_idx, window, cx);
+                }))
+                .child(if is_empty {
+                    placeholder.to_string()
+                } else {
+                    value_display
+                }),
+        )
+}
+
+/// Renders the currently open modal card inside the main workspace container.
+pub fn render_active_modal(
+    shell: &NiGiToShell,
+    modal: &ActiveModal,
+    theme: GpuiTheme,
+    cx: &mut Context<NiGiToShell>,
+) -> impl IntoElement {
+    let focus = shell.modal_focus_handle();
+
+    let card_body = match modal {
+        ActiveModal::Clone {
+            url,
+            destination,
+            active_field,
+        } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child("Clone Remote Repository (SSH / HTTPS)"),
+            )
+            .child(render_input_box(
+                "clone-url-input",
+                "REMOTE URL (git@host:org/repo.git or https://host/org/repo.git)",
+                url.clone(),
+                "https://github.com/org/repo.git",
+                url.is_empty(),
+                *active_field == 0,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_2()
+                    .child(div().flex_1().child(render_input_box(
+                        "clone-dest-input",
+                        "LOCAL DESTINATION DIRECTORY",
+                        destination.clone(),
+                        "/home/cflores/Sources/repos/my-repo",
+                        destination.is_empty(),
+                        *active_field == 1,
+                        1,
+                        theme,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .id("clone-browse-btn")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.bg_elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.prompt_clone_destination(cx);
+                            }))
+                            .child("Browse..."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("clone-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_clone_modal(cx);
+                            }))
+                            .child("Clone Repository"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::CreateBranch { name } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child("Create & Checkout Branch"),
+            )
+            .child(render_input_box(
+                "branch-name-input",
+                "NEW BRANCH NAME (from current HEAD)",
+                name.clone(),
+                "feature/my-new-branch",
+                name.is_empty(),
+                true,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("branch-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_create_branch_modal(cx);
+                            }))
+                            .child("Create Branch"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::Remotes {
+            new_name,
+            new_url,
+            active_field,
+        } => {
+            let remotes = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.remotes.as_slice())
+                .unwrap_or(&[]);
+            let pull_strategy = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.pull_strategy)
+                .unwrap_or(PullStrategy::Rebase);
+            let push_mode = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.push_mode)
+                .unwrap_or(PushMode::SetUpstream);
+
+            let mut remote_rows = div().flex().flex_col().gap_1();
+            if remotes.is_empty() {
+                remote_rows = remote_rows.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("No remotes configured yet."),
+                );
+            } else {
+                for (idx, rem) in remotes.iter().enumerate() {
+                    let rem_name = rem.name.clone();
+                    let badge = match rem.transport {
+                        RemoteTransport::Ssh => "SSH",
+                        RemoteTransport::Https => "HTTPS",
+                        RemoteTransport::LocalPath => "LOCAL",
+                        RemoteTransport::Unknown => "GIT",
+                    };
+                    remote_rows = remote_rows.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.bg_canvas)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .bg(theme.accent_soft)
+                                            .text_color(theme.text_primary)
+                                            .child(badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_primary)
+                                            .child(rem.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(rem.fetch_url.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("remove-remote-btn", idx))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_color(theme.git_deleted)
+                                    .hover(move |s| s.bg(theme.bg_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.remove_remote(&rem_name, cx);
+                                    }))
+                                    .child("Remove"),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child("Remotes & Pull / Push Policies"),
+                )
+                .child(remote_rows)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(div().w(px(120.0)).child(render_input_box(
+                            "remote-name-input",
+                            "ALIAS",
+                            new_name.clone(),
+                            "origin",
+                            new_name.is_empty(),
+                            *active_field == 0,
+                            0,
+                            theme,
+                            cx,
+                        )))
+                        .child(div().flex_1().child(render_input_box(
+                            "remote-url-input",
+                            "SSH OR HTTPS URL",
+                            new_url.clone(),
+                            "git@github.com:org/repo.git",
+                            new_url.is_empty(),
+                            *active_field == 1,
+                            1,
+                            theme,
+                            cx,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("add-remote-submit-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.submit_add_remote(cx);
+                                }))
+                                .child("+ Add Remote"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_color(theme.text_muted).child("Pull Strategy:"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .child(strategy_pill(
+                                            "pull-rebase",
+                                            "Rebase",
+                                            pull_strategy == PullStrategy::Rebase,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_pull_strategy(PullStrategy::Rebase, cx);
+                                            }),
+                                        ))
+                                        .child(strategy_pill(
+                                            "pull-merge",
+                                            "Merge",
+                                            pull_strategy == PullStrategy::Merge,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_pull_strategy(PullStrategy::Merge, cx);
+                                            }),
+                                        ))
+                                        .child(strategy_pill(
+                                            "pull-ff",
+                                            "FF-Only",
+                                            pull_strategy == PullStrategy::FastForwardOnly,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_pull_strategy(
+                                                    PullStrategy::FastForwardOnly,
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_color(theme.text_muted).child("Push Mode:"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .child(strategy_pill(
+                                            "push-upstream",
+                                            "Set Upstream",
+                                            push_mode == PushMode::SetUpstream,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_push_mode(PushMode::SetUpstream, cx);
+                                            }),
+                                        ))
+                                        .child(strategy_pill(
+                                            "push-normal",
+                                            "Normal",
+                                            push_mode == PushMode::Normal,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_push_mode(PushMode::Normal, cx);
+                                            }),
+                                        ))
+                                        .child(strategy_pill(
+                                            "push-lease",
+                                            "Force-With-Lease",
+                                            push_mode == PushMode::ForceWithLease,
+                                            theme,
+                                            cx.listener(|this, _e, _w, cx| {
+                                                this.set_push_mode(PushMode::ForceWithLease, cx);
+                                            }),
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .pt_2()
+                        .child(cancel_button(theme, cx)),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::PatCredentials {
+            host,
+            username,
+            token,
+            active_field,
+        } => {
+            let masked_token = "•".repeat(token.chars().count());
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child("HTTPS Personal Access Token (OS Keyring Vault)"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child("Stored in KWallet / Secret Service (never in .git/config or URLs) and injected via ephemeral 0700 Unix-socket GIT_ASKPASS."),
+                )
+                .child(render_input_box(
+                    "pat-host-input",
+                    "HTTPS HOSTNAME",
+                    host.clone(),
+                    "github.com (or dev.azure.com, gitlab.com)",
+                    host.is_empty(),
+                    *active_field == 0,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(render_input_box(
+                    "pat-user-input",
+                    "USERNAME (leave empty for universal 'x-access-token')",
+                    username.clone(),
+                    "x-access-token",
+                    username.is_empty(),
+                    *active_field == 1,
+                    1,
+                    theme,
+                    cx,
+                ))
+                .child(render_input_box(
+                    "pat-token-input",
+                    "PERSONAL ACCESS TOKEN (MASKED)",
+                    masked_token,
+                    "Click Paste or Ctrl+V to enter PAT",
+                    token.is_empty(),
+                    *active_field == 2,
+                    2,
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .pt_2()
+                        .child(
+                            div()
+                                .id("pat-delete-btn")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .text_xs()
+                                .text_color(theme.git_deleted)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.delete_pat_from_modal(cx);
+                                }))
+                                .child("Delete Stored PAT"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(cancel_button(theme, cx))
+                                .child(
+                                    div()
+                                        .id("pat-save-btn")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.accent_primary)
+                                        .text_xs()
+                                        .text_color(theme.accent_text_on_solid)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.submit_pat_modal(cx);
+                                        }))
+                                        .child("Save to Keyring"),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::SshHostKeyPrompt { host, detail } => {
+            let trust_host = host.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.git_warning)
+                        .child(format!("Untrusted SSH Host Key: {host}")),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.git_warning)
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(detail.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("StrictHostKeyChecking blocked an unknown or changed server fingerprint. Only trust this host if you recognize it."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("ssh-trust-host-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.git_warning)
+                                .text_xs()
+                                .text_color(theme.bg_canvas)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.trust_ssh_host(&trust_host, cx);
+                                }))
+                                .child("Trust Host & Add to known_hosts"),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    div()
+        .id("modal-backdrop")
+        .track_focus(&focus)
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
+            this.handle_modal_key(event, cx);
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(theme.bg_elevated)
+        .border_b_1()
+        .border_color(theme.border_strong)
+        .child(
+            div()
+                .w(px(580.0))
+                .p_4()
+                .rounded_lg()
+                .bg(theme.bg_sidebar)
+                .border_1()
+                .border_color(theme.border_strong)
+                .when(true, |el| el.child(card_body)),
+        )
+}
+
+fn cancel_button(theme: GpuiTheme, cx: &mut Context<NiGiToShell>) -> impl IntoElement {
+    div()
+        .id("modal-close-btn")
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .hover(move |s| s.bg(theme.bg_hover))
+        .text_xs()
+        .text_color(theme.text_secondary)
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _ev, _win, cx| {
+            this.close_modal(cx);
+        }))
+        .child("Close")
+}
+
+fn strategy_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: GpuiTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .bg(if active {
+            theme.accent_primary
+        } else {
+            theme.bg_elevated
+        })
+        .text_color(if active {
+            theme.accent_text_on_solid
+        } else {
+            theme.text_secondary
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
