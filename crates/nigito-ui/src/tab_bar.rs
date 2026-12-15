@@ -163,7 +163,7 @@ pub fn render_tab_bar(
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.open_github_workspace_modal(window, cx);
                         }))
-                        .child("GitHub"),
+                        .child("Workspaces"),
                 )
                 .child(
                     div()

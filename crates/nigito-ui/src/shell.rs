@@ -11,10 +11,10 @@ use gpui::{
 };
 use nigito_core::{
     CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
-    DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderPort, PullRequestMergeMethod,
+    DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderKind, PullRequestMergeMethod,
     PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
 };
-use nigito_git::{GitHubProvider, checkout_github_pr};
+use nigito_git::{AzureDevOpsProvider, checkout_hosted_pr, provider_for};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
 use nigito_session::{
     CommandAction, JsonFileSettingsStore, SettingsStore, WorkspaceManager, build_palette_commands,
@@ -667,6 +667,7 @@ impl NiGiToShell {
                 | ActiveModal::Remotes { active_field, .. }
                 | ActiveModal::CreateTagAt { active_field, .. }
                 | ActiveModal::SshKeys { active_field, .. }
+                | ActiveModal::GitHubWorkspace { active_field, .. }
                 | ActiveModal::CreatePullRequest { active_field, .. }
                 | ActiveModal::PatCredentials { active_field, .. } => {
                     *active_field = field_idx;
@@ -750,8 +751,17 @@ impl NiGiToShell {
                 2 => passphrase.push_str(text),
                 _ => test_host.push_str(text),
             },
-            ActiveModal::GitHubWorkspace { filter } => {
-                filter.push_str(text);
+            ActiveModal::GitHubWorkspace {
+                azure_org,
+                filter,
+                active_field,
+                ..
+            } => {
+                if *active_field == 1 {
+                    azure_org.push_str(text);
+                } else {
+                    filter.push_str(text);
+                }
             }
             ActiveModal::CreatePullRequest {
                 title,
@@ -823,6 +833,7 @@ impl NiGiToShell {
                 match modal {
                     ActiveModal::Clone { active_field, .. }
                     | ActiveModal::CreateTagAt { active_field, .. }
+                    | ActiveModal::GitHubWorkspace { active_field, .. }
                     | ActiveModal::Remotes { active_field, .. } => {
                         *active_field = (*active_field + 1) % 2;
                     }
@@ -916,8 +927,17 @@ impl NiGiToShell {
                             test_host.pop();
                         }
                     },
-                    ActiveModal::GitHubWorkspace { filter } => {
-                        filter.pop();
+                    ActiveModal::GitHubWorkspace {
+                        azure_org,
+                        filter,
+                        active_field,
+                        ..
+                    } => {
+                        if *active_field == 1 {
+                            azure_org.pop();
+                        } else {
+                            filter.pop();
+                        }
                     }
                     ActiveModal::CreatePullRequest {
                         title,
@@ -1794,18 +1814,23 @@ impl NiGiToShell {
         );
     }
 
-    // --- Hito 2.4: GitHub Workspaces & Pull Requests (HostingProviderPort) ---
+    // --- Hito 2.4 & 3.3: Multi-Provider Hosting Workspaces & Pull/Merge Requests (OCP) ---
 
-    fn require_github_pat(&mut self, cx: &mut Context<Self>) -> Option<RedactedSecret> {
-        match self.workspace.github_pat() {
+    fn require_provider_pat(
+        &mut self,
+        provider: HostingProviderKind,
+        cx: &mut Context<Self>,
+    ) -> Option<RedactedSecret> {
+        match self.workspace.provider_pat(provider) {
             Ok(Some(secret)) => Some(secret),
             Ok(None) => {
-                self.status_error = Some(
-                    "No GitHub PAT found in OS Keyring — save a 'github.com' PAT to sync workspaces and PRs"
-                        .to_string(),
-                );
+                let host = provider.host().to_string();
+                self.status_error = Some(format!(
+                    "No {} PAT found in OS Keyring — save a '{host}' PAT to sync workspaces & PRs",
+                    provider.label()
+                ));
                 self.active_modal = Some(ActiveModal::PatCredentials {
-                    host: "github.com".to_string(),
+                    host,
                     username: "x-access-token".to_string(),
                     token: Zeroizing::new(String::new()),
                     active_field: 2,
@@ -1821,14 +1846,60 @@ impl NiGiToShell {
         }
     }
 
+    pub fn select_workspace_provider(
+        &mut self,
+        next_provider: HostingProviderKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveModal::GitHubWorkspace {
+            provider,
+            active_field,
+            ..
+        }) = self.active_modal.as_mut()
+        {
+            *provider = next_provider;
+            *active_field = if next_provider == HostingProviderKind::AzureDevOps {
+                1
+            } else {
+                0
+            };
+            cx.notify();
+        }
+    }
+
     pub fn open_github_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        let detected = self.workspace.active_tab().and_then(|s| s.hosted_repo());
+        let default_provider = detected
+            .as_ref()
+            .map(|h| h.provider)
+            .unwrap_or_else(|| self.workspace.workspace_provider());
+        let default_azure_org = detected
+            .as_ref()
+            .filter(|h| h.provider == HostingProviderKind::AzureDevOps)
+            .and_then(|h| h.owner.split('/').next())
+            .unwrap_or("")
+            .to_string();
+
         self.active_modal = Some(ActiveModal::GitHubWorkspace {
+            provider: default_provider,
+            azure_org: default_azure_org,
             filter: String::new(),
+            active_field: if default_provider == HostingProviderKind::AzureDevOps {
+                1
+            } else {
+                0
+            },
         });
         self.modal_focus.focus(window, cx);
         if self.workspace.github_workspace_repos().is_empty()
-            && self.workspace.github_pat().ok().flatten().is_some()
+            && default_provider != HostingProviderKind::AzureDevOps
+            && self
+                .workspace
+                .provider_pat(default_provider)
+                .ok()
+                .flatten()
+                .is_some()
         {
             self.trigger_sync_github_workspace(cx);
         }
@@ -1840,9 +1911,11 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
-        if session.github_owner_repo().is_none() {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        if session.hosted_repo().is_none() {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1880,16 +1953,30 @@ impl NiGiToShell {
     }
 
     pub fn trigger_sync_github_workspace(&mut self, cx: &mut Context<Self>) {
-        let Some(pat) = self.require_github_pat(cx) else {
+        let (provider, azure_org) = match &self.active_modal {
+            Some(ActiveModal::GitHubWorkspace {
+                provider,
+                azure_org,
+                ..
+            }) => (*provider, azure_org.clone()),
+            _ => (self.workspace.workspace_provider(), String::new()),
+        };
+
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
+        let label = provider.label();
         self.status_error = None;
-        self.status_notice = Some("Syncing GitHub workspace repositories...".to_string());
+        self.status_notice = Some(format!("Syncing {label} workspace repositories..."));
         cx.notify();
 
-        let bg_task = cx
-            .background_executor()
-            .spawn(async move { GitHubProvider::new().list_workspace_repos(&pat) });
+        let bg_task = cx.background_executor().spawn(async move {
+            if provider == HostingProviderKind::AzureDevOps {
+                AzureDevOpsProvider::new().list_org_repos(&pat, &azure_org)
+            } else {
+                provider_for(provider).list_workspace_repos(&pat)
+            }
+        });
 
         cx.spawn(async move |this, cx| {
             let outcome = bg_task.await;
@@ -1897,14 +1984,13 @@ impl NiGiToShell {
                 match outcome {
                     Ok(repos) => {
                         let count = repos.len();
-                        shell.workspace.set_github_workspace_repos(repos);
+                        shell.workspace.set_hosting_workspace_repos(provider, repos);
                         shell.status_error = None;
-                        shell.status_notice =
-                            Some(format!("Synced {count} GitHub repositories"));
+                        shell.status_notice = Some(format!("Synced {count} {label} repositories"));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -1952,28 +2038,32 @@ impl NiGiToShell {
     }
 
     pub fn trigger_refresh_pull_requests(&mut self, cx: &mut Context<Self>) {
-        let Some((owner, repo)) = self
-            .workspace
-            .active_tab()
-            .and_then(|s| s.github_owner_repo())
-        else {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        let Some(hosted) = self.workspace.active_tab().and_then(|s| s.hosted_repo()) else {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
-        let Some(pat) = self.require_github_pat(cx) else {
+        let Some(pat) = self.require_provider_pat(hosted.provider, cx) else {
             return;
         };
 
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
         self.status_error = None;
-        self.status_notice = Some(format!("Loading open Pull Requests for {owner}/{repo}..."));
+        self.status_notice = Some(format!(
+            "Loading open {provider_label} PRs/MRs for {owner}/{repo}..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().list_pull_requests(&pat, &owner_bg, &repo_bg)
+            provider_for(provider).list_pull_requests(&pat, &owner_bg, &repo_bg)
         });
 
         cx.spawn(async move |this, cx| {
@@ -1985,12 +2075,12 @@ impl NiGiToShell {
                         shell.workspace.set_active_pull_requests(prs);
                         shell.status_error = None;
                         shell.status_notice = Some(format!(
-                            "Loaded {count} open Pull Request(s) for {owner}/{repo}"
+                            "Loaded {count} open {provider_label} PR/MR(s) for {owner}/{repo}"
                         ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -2023,9 +2113,11 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
-        let Some((owner, repo)) = session.github_owner_repo() else {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        let Some(hosted) = session.hosted_repo() else {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -2036,7 +2128,11 @@ impl NiGiToShell {
             cx.notify();
             return;
         }
-        let Some(pat) = self.require_github_pat(cx) else {
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
 
@@ -2051,13 +2147,15 @@ impl NiGiToShell {
 
         self.active_modal = None;
         self.status_error = None;
-        self.status_notice = Some(format!("Creating Pull Request in {owner}/{repo}..."));
+        self.status_notice = Some(format!(
+            "Creating {provider_label} PR/MR in {owner}/{repo}..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().create_pull_request(&pat, &owner_bg, &repo_bg, &input)
+            provider_for(provider).create_pull_request(&pat, &owner_bg, &repo_bg, &input)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2073,12 +2171,13 @@ impl NiGiToShell {
                             session.selected_pr_number = Some(pr_num);
                         }
                         shell.status_error = None;
-                        shell.status_notice =
-                            Some(format!("Created Pull Request #{pr_num} in {owner}/{repo}"));
+                        shell.status_notice = Some(format!(
+                            "Created {provider_label} #{pr_num} in {owner}/{repo}"
+                        ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -2101,17 +2200,21 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
+        let provider = session
+            .hosted_repo()
+            .map(|h| h.provider)
+            .unwrap_or(HostingProviderKind::GitHub);
         let remote_name = session
             .primary_remote_name()
             .unwrap_or_else(|| "origin".to_string());
         let repo_path = session.tab.root_path.clone();
 
         self.status_error = None;
-        self.status_notice = Some(format!("Fetching & checking out PR #{pr_number}..."));
+        self.status_notice = Some(format!("Fetching & checking out #{pr_number}..."));
         cx.notify();
 
         let bg_task = cx.background_executor().spawn(async move {
-            checkout_github_pr(&repo_path, &remote_name, pr_number)
+            checkout_hosted_pr(&repo_path, &remote_name, provider, pr_number)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2122,7 +2225,7 @@ impl NiGiToShell {
                         shell.workspace.refresh_active();
                         shell.status_error = None;
                         shell.status_notice =
-                            Some(format!("Checked out PR #{pr_number} on '{local_branch}'"));
+                            Some(format!("Checked out #{pr_number} on '{local_branch}'"));
                     }
                     Err(err) => {
                         shell.status_error = Some(err.to_string());
@@ -2140,25 +2243,27 @@ impl NiGiToShell {
         method: PullRequestMergeMethod,
         cx: &mut Context<Self>,
     ) {
-        let Some((owner, repo)) = self
-            .workspace
-            .active_tab()
-            .and_then(|s| s.github_owner_repo())
-        else {
+        let Some(hosted) = self.workspace.active_tab().and_then(|s| s.hosted_repo()) else {
             return;
         };
-        let Some(pat) = self.require_github_pat(cx) else {
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
 
         self.status_error = None;
-        self.status_notice = Some(format!("Merging Pull Request #{pr_number} ({method:?})..."));
+        self.status_notice = Some(format!(
+            "Merging {provider_label} #{pr_number} ({method:?})..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().merge_pull_request(&pat, &owner_bg, &repo_bg, pr_number, method)
+            provider_for(provider).merge_pull_request(&pat, &owner_bg, &repo_bg, pr_number, method)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2174,12 +2279,12 @@ impl NiGiToShell {
                         }
                         shell.status_error = None;
                         shell.status_notice = Some(format!(
-                            "Merged Pull Request #{pr_number} in {owner}/{repo}"
+                            "Merged {provider_label} #{pr_number} in {owner}/{repo}"
                         ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,

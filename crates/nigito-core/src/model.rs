@@ -345,6 +345,52 @@ pub struct SshKeyInfo {
     pub has_stored_passphrase: bool,
 }
 
+/// Supported Git hosting platforms behind `HostingProviderPort` (OCP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HostingProviderKind {
+    #[default]
+    GitHub,
+    GitLab,
+    AzureDevOps,
+}
+
+impl HostingProviderKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+            Self::AzureDevOps => "Azure DevOps",
+        }
+    }
+
+    #[must_use]
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::GitHub => "github.com",
+            Self::GitLab => "gitlab.com",
+            Self::AzureDevOps => "dev.azure.com",
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_plural_label(self) -> &'static str {
+        match self {
+            Self::GitLab => "MERGE REQUESTS",
+            Self::GitHub | Self::AzureDevOps => "PULL REQUESTS",
+        }
+    }
+}
+
+/// Resolved remote hosting provider coordinates extracted from a Git remote URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedRepoRef {
+    pub provider: HostingProviderKind,
+    /// GitHub: `owner`, GitLab: `group[/subgroup]`, Azure DevOps: `org/project`.
+    pub owner: String,
+    pub repo: String,
+}
+
 /// Remote repository discovered via a `HostingProviderPort` (GitHub, Azure DevOps, GitLab).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedRepo {

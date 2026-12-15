@@ -3,7 +3,9 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{CommitOid, PullStrategy, PushMode, RemoteTransport, ResetMode};
+use nigito_core::{
+    CommitOid, HostingProviderKind, PullStrategy, PushMode, RemoteTransport, ResetMode,
+};
 use nigito_session::{build_palette_commands, filter_palette_commands};
 use zeroize::Zeroizing;
 
@@ -63,7 +65,10 @@ pub enum ActiveModal {
         active_field: u8,
     },
     GitHubWorkspace {
+        provider: HostingProviderKind,
+        azure_org: String,
         filter: String,
+        active_field: u8,
     },
     CreatePullRequest {
         title: String,
@@ -1328,7 +1333,14 @@ pub fn render_active_modal(
                 .into_any_element()
         }
 
-        ActiveModal::GitHubWorkspace { filter } => {
+        ActiveModal::GitHubWorkspace {
+            provider,
+            azure_org,
+            filter,
+            active_field,
+        } => {
+            let selected_provider = *provider;
+            let provider_label = selected_provider.label();
             let repos_root = shell.default_repos_root();
             let query = filter.trim().to_ascii_lowercase();
             let all_repos = shell.workspace().github_workspace_repos();
@@ -1348,7 +1360,7 @@ pub fn render_active_modal(
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .max_h(px(320.0))
+                .max_h(px(300.0))
                 .overflow_y_scroll();
 
             if all_repos.is_empty() {
@@ -1361,7 +1373,10 @@ pub fn render_active_modal(
                         .border_color(theme.border_subtle)
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("Click '↻ Sync GitHub Repos' to list your public & private GitHub repositories using your OS Keyring PAT."),
+                        .child(format!(
+                            "Click '↻ Sync {provider_label}' to list repositories using your OS Keyring PAT ({}).",
+                            selected_provider.host()
+                        )),
                 );
             } else if filtered.is_empty() {
                 repo_rows = repo_rows.child(
@@ -1533,7 +1548,7 @@ pub fn render_active_modal(
                             div()
                                 .text_sm()
                                 .text_color(theme.text_primary)
-                                .child("GitHub Workspace Synchronization"),
+                                .child("Hosting Workspace Synchronization"),
                         )
                         .child(
                             div()
@@ -1548,16 +1563,64 @@ pub fn render_active_modal(
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     this.trigger_sync_github_workspace(cx);
                                 }))
-                                .child("↻ Sync GitHub Repos"),
+                                .child(format!("↻ Sync {provider_label}")),
                         ),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(strategy_pill(
+                            "ws-provider-github",
+                            "GitHub",
+                            selected_provider == HostingProviderKind::GitHub,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::GitHub, cx);
+                            }),
+                        ))
+                        .child(strategy_pill(
+                            "ws-provider-gitlab",
+                            "GitLab",
+                            selected_provider == HostingProviderKind::GitLab,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::GitLab, cx);
+                            }),
+                        ))
+                        .child(strategy_pill(
+                            "ws-provider-ado",
+                            "Azure DevOps",
+                            selected_provider == HostingProviderKind::AzureDevOps,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::AzureDevOps, cx);
+                            }),
+                        )),
+                )
+                .when(selected_provider == HostingProviderKind::AzureDevOps, |el| {
+                    el.child(render_input_box(
+                        "ado-org-input",
+                        "AZURE DEVOPS ORGANIZATION (dev.azure.com/<org>)",
+                        azure_org.clone(),
+                        "my-organization",
+                        azure_org.is_empty(),
+                        *active_field == 1,
+                        1,
+                        theme,
+                        cx,
+                    ))
+                })
                 .child(render_input_box(
                     "gh-workspace-filter-input",
                     "FILTER REPOSITORIES (clone target: ~/Sources/repos/<name>)",
                     filter.clone(),
                     "Type to filter by name or description...",
                     filter.is_empty(),
-                    true,
+                    *active_field == 0,
                     0,
                     theme,
                     cx,
@@ -1574,7 +1637,11 @@ pub fn render_active_modal(
                             div()
                                 .text_xs()
                                 .text_color(theme.text_muted)
-                                .child(format!("{} repositories cached", all_repos.len())),
+                                .child(format!(
+                                    "{} repositories cached ({})",
+                                    all_repos.len(),
+                                    shell.workspace().workspace_provider().label()
+                                )),
                         )
                         .child(cancel_button(theme, cx)),
                 )

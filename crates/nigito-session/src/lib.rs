@@ -16,15 +16,16 @@ use nigito_core::{
     BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary,
     ConflictFile, ConflictResolutionChoice, CoreResult, DiffSource, DiffViewMode, FileChangeStatus,
     FileDiff, FileListViewMode, GitConflictPort, GitHistoryPort, GitReadPort, GitRemotePort,
-    GitStagingPort, GitStashPort, HostedRepo, InProgressOperation, PullRequestSummary,
-    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor,
-    RepositoryTab, ResetMode, SecretStore, SecurityFinding, SshKeyInfo, StashEntry, ThemeMode,
-    UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
+    GitStagingPort, GitStashPort, HostedRepo, HostedRepoRef, HostingProviderKind,
+    InProgressOperation, PullRequestSummary, PullStrategy, PushMode, RedactedSecret, RefScope,
+    RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab, ResetMode, SecretStore,
+    SecurityFinding, SshKeyInfo, StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger,
+    WorktreeStatus,
 };
 use nigito_git::{
     GixGitReader, SanitizedGitConflict, SanitizedGitHistory, SanitizedGitRemote,
     SanitizedGitStaging, SanitizedGitStash, checkout_branch, create_and_checkout_branch,
-    execute_redo_on_repo, execute_undo_on_repo, parse_github_owner_repo,
+    detect_hosted_repo, execute_redo_on_repo, execute_undo_on_repo, parse_github_owner_repo,
     validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
@@ -401,6 +402,19 @@ impl TabSession {
         }
     }
 
+    /// Resolves `(provider, owner, repo)` if any remote points to GitHub, GitLab, or Azure DevOps (preferring `origin`).
+    #[must_use]
+    pub fn hosted_repo(&self) -> Option<HostedRepoRef> {
+        if let Some(origin) = self.remotes.iter().find(|r| r.name == "origin")
+            && let Some(parsed) = detect_hosted_repo(&origin.fetch_url)
+        {
+            return Some(parsed);
+        }
+        self.remotes
+            .iter()
+            .find_map(|r| detect_hosted_repo(&r.fetch_url))
+    }
+
     /// Resolves `(owner, repo)` if any configured remote points to `github.com` (preferring `origin`).
     #[must_use]
     pub fn github_owner_repo(&self) -> Option<(String, String)> {
@@ -501,6 +515,7 @@ pub struct WorkspaceManager {
     ssh_key_manager: SshKeyManager,
     default_ssh_key: Option<PathBuf>,
     repo_ssh_keys: HashMap<PathBuf, PathBuf>,
+    workspace_provider: HostingProviderKind,
     github_workspace_repos: Vec<HostedRepo>,
 }
 
@@ -522,8 +537,14 @@ impl WorkspaceManager {
             ssh_key_manager: SshKeyManager::for_default_locations(),
             default_ssh_key: None,
             repo_ssh_keys: HashMap::new(),
+            workspace_provider: HostingProviderKind::GitHub,
             github_workspace_repos: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn workspace_provider(&self) -> HostingProviderKind {
+        self.workspace_provider
     }
 
     #[must_use]
@@ -535,12 +556,26 @@ impl WorkspaceManager {
         self.github_workspace_repos = repos;
     }
 
-    /// Retrieves the stored GitHub Personal Access Token from the OS keyring, if any.
-    pub fn github_pat(&self) -> CoreResult<Option<RedactedSecret>> {
+    pub fn set_hosting_workspace_repos(
+        &mut self,
+        provider: HostingProviderKind,
+        repos: Vec<HostedRepo>,
+    ) {
+        self.workspace_provider = provider;
+        self.github_workspace_repos = repos;
+    }
+
+    /// Retrieves the stored Personal Access Token for `provider` from the OS keyring, if any.
+    pub fn provider_pat(&self, provider: HostingProviderKind) -> CoreResult<Option<RedactedSecret>> {
         Ok(self
             .secret_store
-            .retrieve_host_credentials("github.com")?
+            .retrieve_host_credentials(provider.host())?
             .map(|(_, secret)| secret))
+    }
+
+    /// Retrieves the stored GitHub Personal Access Token from the OS keyring, if any.
+    pub fn github_pat(&self) -> CoreResult<Option<RedactedSecret>> {
+        self.provider_pat(HostingProviderKind::GitHub)
     }
 
     /// Updates cached pull requests for the active tab, clearing selection if the selected PR disappeared.

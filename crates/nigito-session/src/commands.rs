@@ -145,18 +145,19 @@ pub fn build_palette_commands(workspace: &WorkspaceManager) -> Vec<PaletteComman
                 action: CommandAction::StashPopLatest,
             });
         }
-        if session.github_owner_repo().is_some() {
+        if let Some(hosted) = session.hosted_repo() {
+            let provider_name = hosted.provider.label();
             commands.push(PaletteCommand {
-                id: "github.refresh_prs".to_string(),
-                title: "Refresh GitHub Pull Requests".to_string(),
-                category: "GitHub",
+                id: "hosting.refresh_prs".to_string(),
+                title: format!("Refresh {provider_name} Pull / Merge Requests"),
+                category: provider_name,
                 shortcut: None,
                 action: CommandAction::RefreshPullRequests,
             });
             commands.push(PaletteCommand {
-                id: "github.create_pr".to_string(),
-                title: "Create GitHub Pull Request".to_string(),
-                category: "GitHub",
+                id: "hosting.create_pr".to_string(),
+                title: format!("Create {provider_name} Pull / Merge Request"),
+                category: provider_name,
                 shortcut: None,
                 action: CommandAction::OpenCreatePullRequest,
             });
@@ -165,9 +166,9 @@ pub fn build_palette_commands(workspace: &WorkspaceManager) -> Vec<PaletteComman
 
     // Global workspace & security commands
     commands.push(PaletteCommand {
-        id: "workspace.github".to_string(),
-        title: "GitHub Workspace Synchronization".to_string(),
-        category: "GitHub",
+        id: "workspace.hosting".to_string(),
+        title: "Hosting Workspaces (GitHub / GitLab / Azure DevOps)".to_string(),
+        category: "Workspaces",
         shortcut: None,
         action: CommandAction::OpenGitHubWorkspace,
     });
