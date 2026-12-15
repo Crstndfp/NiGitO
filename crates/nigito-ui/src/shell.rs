@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
 };
 use nigito_core::{
@@ -61,6 +61,33 @@ pub struct NiGiToShell {
     modal_focus: FocusHandle,
     commit_search_focus: FocusHandle,
     root_focus: FocusHandle,
+    ui_font_family: SharedString,
+}
+
+fn resolve_system_ui_font(cx: &mut Context<NiGiToShell>) -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        SharedString::from(".SystemUIFont")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        const PREFERRED: &[&str] = &[
+            "Inter",
+            "Adwaita Sans",
+            "Noto Sans",
+            "Cantarell",
+            "Liberation Sans",
+            "DejaVu Sans",
+        ];
+        let available = cx.text_system().all_font_names();
+        for &candidate in PREFERRED {
+            if available.iter().any(|name| name == candidate) {
+                return SharedString::from(candidate);
+            }
+        }
+        SharedString::from("sans-serif")
+    }
 }
 
 impl NiGiToShell {
@@ -89,6 +116,8 @@ impl NiGiToShell {
         })
         .detach();
 
+        let ui_font_family = resolve_system_ui_font(cx);
+
         Self {
             workspace,
             settings_store,
@@ -104,6 +133,7 @@ impl NiGiToShell {
             modal_focus: cx.focus_handle(),
             commit_search_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
+            ui_font_family,
         }
     }
 
@@ -2859,6 +2889,7 @@ impl Render for NiGiToShell {
             .flex()
             .flex_col()
             .size_full()
+            .font_family(self.ui_font_family.clone())
             .bg(theme.bg_canvas)
             .text_color(theme.text_primary)
             .child(render_tab_bar(self, theme, cx))
