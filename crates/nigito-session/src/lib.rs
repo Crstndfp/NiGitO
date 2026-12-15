@@ -13,14 +13,15 @@ use std::sync::Arc;
 
 use nigito_core::{
     BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult,
-    DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitReadPort, GitRemotePort,
-    GitStagingPort, GitStashPort, PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo,
-    RepoId, RepoSecurityAuditor, RepositoryTab, SecretStore, SecurityFinding, StashEntry,
-    ThemeMode, UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
+    DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitHistoryPort, GitReadPort,
+    GitRemotePort, GitStagingPort, GitStashPort, InProgressOperation, PullStrategy, PushMode,
+    RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab, ResetMode,
+    SecretStore, SecurityFinding, StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger,
+    WorktreeStatus,
 };
 use nigito_git::{
-    GixGitReader, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash, checkout_branch,
-    create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
+    GixGitReader, SanitizedGitHistory, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash,
+    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
     validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
@@ -54,6 +55,7 @@ pub struct TabSession {
     pub graph_rows: Vec<GraphRow>,
     pub has_more_commits: bool,
     pub worktree_status: WorktreeStatus,
+    pub in_progress_op: Option<InProgressOperation>,
     pub diff_view_mode: DiffViewMode,
     /// `(file_path, source)` currently open in the center Diff viewer (worktree or historical commit).
     pub selected_diff_target: Option<(PathBuf, DiffSource)>,
@@ -91,6 +93,7 @@ impl TabSession {
             graph_rows: Vec::new(),
             has_more_commits: false,
             worktree_status: WorktreeStatus::default(),
+            in_progress_op: None,
             diff_view_mode: DiffViewMode::Inline,
             selected_diff_target: None,
             selected_diff: None,
@@ -150,11 +153,15 @@ impl TabSession {
 
     /// Refreshes working-tree unstaged/staged status and updates the currently open inline diff if any.
     pub fn refresh_worktree(&mut self, reader: &dyn GitReadPort) -> bool {
+        let new_op = SanitizedGitHistory::new().detect_in_progress(&self.tab.root_path);
+        let op_changed = new_op != self.in_progress_op;
+        self.in_progress_op = new_op;
+
         let Ok(new_status) = reader.read_worktree_status(&self.tab.root_path) else {
-            return false;
+            return op_changed;
         };
 
-        let changed = new_status != self.worktree_status;
+        let changed = op_changed || (new_status != self.worktree_status);
         self.tab.wip_count = new_status.total_changes();
         self.worktree_status = new_status;
 
@@ -826,6 +833,217 @@ impl WorkspaceManager {
         if let Some(session) = self.active_tab_mut() {
             session.clear_inline_diff();
         }
+    }
+
+    // --- Hito 2.2: Interactive Commit DAG Mutations ---
+
+    pub fn create_branch_at_active(
+        &mut self,
+        branch_name: &str,
+        target: &CommitOid,
+        checkout: bool,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let prev_branch = session.tab.active_branch.clone();
+        let before_head = session.current_head_oid();
+        SanitizedGitHistory::new().create_branch_at(
+            &session.tab.root_path,
+            branch_name,
+            target,
+            checkout,
+        )?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        if checkout {
+            let after_head = session.current_head_oid();
+            session.undo_ledger.record(UndoEntry {
+                description: format!("Create & checkout {}", branch_name.trim()),
+                kind: UndoActionKind::CheckoutBranch {
+                    from_branch: prev_branch,
+                    to_branch: branch_name.trim().to_string(),
+                },
+                before_head,
+                after_head,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn delete_local_branch_active(&mut self, branch_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().delete_local_branch(&session.tab.root_path, branch_name, false)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn create_tag_at_active(
+        &mut self,
+        tag_name: &str,
+        target: &CommitOid,
+        message: Option<&str>,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let head = session.current_head_oid();
+        SanitizedGitHistory::new().create_tag_at(
+            &session.tab.root_path,
+            tag_name,
+            target,
+            message,
+        )?;
+        let clean_tag = tag_name.trim().to_string();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Create tag {clean_tag}"),
+            kind: UndoActionKind::CreateTag {
+                tag_name: clean_tag,
+                target: target.clone(),
+            },
+            before_head: head.clone(),
+            after_head: head,
+        });
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn delete_tag_active(&mut self, tag_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().delete_tag(&session.tab.root_path, tag_name)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn merge_into_head_active(&mut self, source_ref_or_oid: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().merge_into_head(&session.tab.root_path, source_ref_or_oid);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Merge '{source_ref_or_oid}'"),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("merge {source_ref_or_oid}"),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn rebase_head_onto_active(&mut self, onto_ref_or_oid: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().rebase_head_onto(&session.tab.root_path, onto_ref_or_oid);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Rebase onto '{onto_ref_or_oid}'"),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("rebase {onto_ref_or_oid}"),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn cherry_pick_active(&mut self, target: &CommitOid) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().cherry_pick_commit(&session.tab.root_path, target);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Cherry-pick {}", target.short()),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("cherry-pick {}", target.short()),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn revert_commit_active(&mut self, target: &CommitOid) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().revert_commit(&session.tab.root_path, target);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Revert {}", target.short()),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("revert {}", target.short()),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn reset_head_to_active(&mut self, target: &CommitOid, mode: ResetMode) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        SanitizedGitHistory::new().reset_head_to(&session.tab.root_path, target, mode)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Reset ({mode:?}) to {}", target.short()),
+            kind: UndoActionKind::LocalReset,
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn abort_in_progress_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(op) = session.in_progress_op else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().abort_in_progress(&session.tab.root_path, op)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn continue_in_progress_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(op) = session.in_progress_op else {
+            return Ok(());
+        };
+        let res = SanitizedGitHistory::new().continue_in_progress(&session.tab.root_path, op);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res
     }
 
     pub fn push_tab(&mut self, tab: RepositoryTab) -> usize {

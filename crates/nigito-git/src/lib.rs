@@ -17,8 +17,8 @@ use std::path::Path;
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
 
 pub use history::{
-    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
-    validate_branch_name,
+    SanitizedGitHistory, checkout_branch, create_and_checkout_branch, execute_redo_on_repo,
+    execute_undo_on_repo, validate_branch_name, validate_tag_name,
 };
 pub use reader::GixGitReader;
 pub use remote::SanitizedGitRemote;

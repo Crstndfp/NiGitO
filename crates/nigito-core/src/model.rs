@@ -287,6 +287,35 @@ pub enum DiffSource {
     Commit(CommitOid),
 }
 
+/// Reset modes exposed in the Commit DAG context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+/// Active multi-step Git sequencer or merge state detected inside `.git/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InProgressOperation {
+    Merging,
+    Rebasing,
+    CherryPicking,
+    Reverting,
+}
+
+impl InProgressOperation {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Merging => "Merge",
+            Self::Rebasing => "Rebase",
+            Self::CherryPicking => "Cherry-Pick",
+            Self::Reverting => "Revert",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

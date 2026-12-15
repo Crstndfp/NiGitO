@@ -9,6 +9,7 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> CoreResult<Output> {
     Command::new("git")
         .current_dir(repo_path)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
         .args(["-c", "core.quotepath=false", "-c", "color.ui=never"])
         .args(args)
         .output()

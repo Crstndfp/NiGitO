@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicBool;
 use crate::error::CoreResult;
 use crate::model::{
     BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest, DiffHunk,
-    FileDiff, PullStrategy, PushMode, RemoteInfo, RepositoryTab, StashEntry, WorktreeStatus,
+    FileDiff, InProgressOperation, PullStrategy, PushMode, RemoteInfo, RepositoryTab, ResetMode,
+    StashEntry, WorktreeStatus,
 };
 use crate::security::{RedactedSecret, SecurityFinding};
 
@@ -75,6 +76,34 @@ pub trait GitStashPort: Send + Sync {
     fn stash_pop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
     fn stash_apply(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
     fn stash_drop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
+}
+
+/// Interactive Commit DAG mutations (Branch, Tag, Merge, Rebase, Cherry-Pick, Revert, Reset, Sequencer).
+pub trait GitHistoryPort: Send + Sync {
+    fn detect_in_progress(&self, repo_path: &Path) -> Option<InProgressOperation>;
+    fn create_branch_at(
+        &self,
+        repo_path: &Path,
+        branch_name: &str,
+        target: &CommitOid,
+        checkout: bool,
+    ) -> CoreResult<()>;
+    fn delete_local_branch(&self, repo_path: &Path, branch_name: &str, force: bool) -> CoreResult<()>;
+    fn create_tag_at(
+        &self,
+        repo_path: &Path,
+        tag_name: &str,
+        target: &CommitOid,
+        message: Option<&str>,
+    ) -> CoreResult<()>;
+    fn delete_tag(&self, repo_path: &Path, tag_name: &str) -> CoreResult<()>;
+    fn merge_into_head(&self, repo_path: &Path, source_ref_or_oid: &str) -> CoreResult<()>;
+    fn rebase_head_onto(&self, repo_path: &Path, onto_ref_or_oid: &str) -> CoreResult<()>;
+    fn cherry_pick_commit(&self, repo_path: &Path, target: &CommitOid) -> CoreResult<()>;
+    fn revert_commit(&self, repo_path: &Path, target: &CommitOid) -> CoreResult<()>;
+    fn reset_head_to(&self, repo_path: &Path, target: &CommitOid, mode: ResetMode) -> CoreResult<()>;
+    fn abort_in_progress(&self, repo_path: &Path, op: InProgressOperation) -> CoreResult<()>;
+    fn continue_in_progress(&self, repo_path: &Path, op: InProgressOperation) -> CoreResult<()>;
 }
 
 /// Remote network operations executed via sanitized `git` CLI subprocesses.

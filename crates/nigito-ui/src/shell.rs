@@ -4,18 +4,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PathPromptOptions, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, div,
+    ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
 };
 use nigito_core::{
     CancellationToken, CommitOid, CoreError, DiffViewMode, FileListViewMode, GitRemotePort,
-    PullStrategy, PushMode, RefScope, RemoteProgress, ThemeTokens,
+    PullStrategy, PushMode, RefScope, RemoteProgress, ResetMode, ThemeTokens,
 };
 use nigito_security::trust_and_append_ssh_host_key;
 use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
 use zeroize::Zeroizing;
 
+use crate::context_menu::{CommitContextMenu, render_commit_context_menu};
 use crate::diff_view::render_diff_viewport;
 use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
@@ -43,6 +44,7 @@ pub struct NiGiToShell {
     status_error: Option<String>,
     status_notice: Option<String>,
     active_modal: Option<ActiveModal>,
+    context_menu: Option<CommitContextMenu>,
     remote_job: Option<ActiveRemoteJob>,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
@@ -83,6 +85,7 @@ impl NiGiToShell {
             status_error: None,
             status_notice: None,
             active_modal: None,
+            context_menu: None,
             remote_job: None,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
@@ -614,6 +617,7 @@ impl NiGiToShell {
             match modal {
                 ActiveModal::Clone { active_field, .. }
                 | ActiveModal::Remotes { active_field, .. }
+                | ActiveModal::CreateTagAt { active_field, .. }
                 | ActiveModal::PatCredentials { active_field, .. } => {
                     *active_field = field_idx;
                 }
@@ -648,7 +652,21 @@ impl NiGiToShell {
                     destination.push_str(text);
                 }
             }
-            ActiveModal::CreateBranch { name } => name.push_str(text),
+            ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
+                name.push_str(text);
+            }
+            ActiveModal::CreateTagAt {
+                name,
+                message,
+                active_field,
+                ..
+            } => {
+                if *active_field == 0 {
+                    name.push_str(text);
+                } else {
+                    message.push_str(text);
+                }
+            }
             ActiveModal::Remotes {
                 new_name,
                 new_url,
@@ -670,7 +688,9 @@ impl NiGiToShell {
                 1 => username.push_str(text),
                 _ => token.push_str(text),
             },
-            ActiveModal::SshHostKeyPrompt { .. } => {}
+            ActiveModal::SshHostKeyPrompt { .. }
+            | ActiveModal::ConfirmHardReset { .. }
+            | ActiveModal::BranchDropAction { .. } => {}
         }
     }
 
@@ -688,6 +708,7 @@ impl NiGiToShell {
             if let Some(modal) = self.active_modal.as_mut() {
                 match modal {
                     ActiveModal::Clone { active_field, .. }
+                    | ActiveModal::CreateTagAt { active_field, .. }
                     | ActiveModal::Remotes { active_field, .. } => {
                         *active_field = (*active_field + 1) % 2;
                     }
@@ -714,8 +735,21 @@ impl NiGiToShell {
                             destination.pop();
                         }
                     }
-                    ActiveModal::CreateBranch { name } => {
+                    ActiveModal::CreateBranch { name }
+                    | ActiveModal::CreateBranchAt { name, .. } => {
                         name.pop();
+                    }
+                    ActiveModal::CreateTagAt {
+                        name,
+                        message,
+                        active_field,
+                        ..
+                    } => {
+                        if *active_field == 0 {
+                            name.pop();
+                        } else {
+                            message.pop();
+                        }
                     }
                     ActiveModal::Remotes {
                         new_name,
@@ -744,7 +778,9 @@ impl NiGiToShell {
                             token.pop();
                         }
                     },
-                    ActiveModal::SshHostKeyPrompt { .. } => {}
+                    ActiveModal::SshHostKeyPrompt { .. }
+                    | ActiveModal::ConfirmHardReset { .. }
+                    | ActiveModal::BranchDropAction { .. } => {}
                 }
                 cx.notify();
             }
@@ -754,6 +790,8 @@ impl NiGiToShell {
             match self.active_modal {
                 Some(ActiveModal::Clone { .. }) => self.submit_clone_modal(cx),
                 Some(ActiveModal::CreateBranch { .. }) => self.submit_create_branch_modal(cx),
+                Some(ActiveModal::CreateBranchAt { .. }) => self.submit_create_branch_at_modal(cx),
+                Some(ActiveModal::CreateTagAt { .. }) => self.submit_create_tag_at_modal(cx),
                 Some(ActiveModal::Remotes { .. }) => self.submit_add_remote(cx),
                 Some(ActiveModal::PatCredentials { .. }) => self.submit_pat_modal(cx),
                 _ => {}
@@ -818,6 +856,361 @@ impl NiGiToShell {
             Err(err) => self.status_error = Some(err.to_string()),
         }
         cx.notify();
+    }
+
+    // --- Hito 2.2: Interactive DAG Context Menu, Drag & Drop, and Sequencer Handlers ---
+
+    pub fn open_commit_context_menu(
+        &mut self,
+        commit_idx: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.select_commit_active(commit_idx);
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let Some(commit) = session.commits.get(commit_idx) else {
+            return;
+        };
+
+        let mut local_branches = Vec::new();
+        let mut remote_branches = Vec::new();
+        let mut tags = Vec::new();
+        if let Some(refs) = session.refs_by_commit.get(&commit.oid) {
+            for r in refs {
+                match r.scope {
+                    RefScope::Local => local_branches.push((r.name.clone(), r.is_head)),
+                    RefScope::Remote => remote_branches.push(r.name.clone()),
+                    RefScope::Tag => tags.push(r.name.clone()),
+                }
+            }
+        }
+
+        self.context_menu = Some(CommitContextMenu {
+            commit_idx,
+            oid: commit.oid.clone(),
+            subject: commit.subject.clone(),
+            local_branches,
+            remote_branches,
+            tags,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_branch_drop_on_commit(
+        &mut self,
+        dragged_branch: String,
+        target_commit_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let Some(commit) = session.commits.get(target_commit_idx) else {
+            return;
+        };
+
+        let target_branch = session
+            .refs_by_commit
+            .get(&commit.oid)
+            .and_then(|refs| {
+                refs.iter()
+                    .find(|r| r.scope == RefScope::Local)
+                    .or_else(|| refs.iter().find(|r| r.scope == RefScope::Remote))
+            })
+            .map(|r| r.name.clone());
+
+        if target_branch.as_deref() == Some(dragged_branch.as_str()) {
+            return;
+        }
+
+        let target_label = target_branch
+            .clone()
+            .unwrap_or_else(|| commit.oid.short().to_string());
+        let target_ref = target_branch.unwrap_or_else(|| commit.oid.as_str().to_string());
+
+        self.active_modal = Some(ActiveModal::BranchDropAction {
+            source_branch: dragged_branch,
+            target_label,
+            target_ref,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_create_branch_at_modal(
+        &mut self,
+        target: CommitOid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::CreateBranchAt {
+            name: "feature/".to_string(),
+            target,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_create_branch_at_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::CreateBranchAt { name, target }) = self.active_modal.clone() else {
+            return;
+        };
+        match self.workspace.create_branch_at_active(&name, &target, true) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Created & checked out '{}' at {}",
+                    name.trim(),
+                    target.short()
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn open_create_tag_at_modal(
+        &mut self,
+        target: CommitOid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::CreateTagAt {
+            name: "v".to_string(),
+            message: String::new(),
+            target,
+            active_field: 0,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_create_tag_at_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::CreateTagAt {
+            name,
+            message,
+            target,
+            ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        let msg_opt = (!message.trim().is_empty()).then_some(message.as_str());
+        match self.workspace.create_tag_at_active(&name, &target, msg_opt) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice =
+                    Some(format!("Created tag '{}' at {}", name.trim(), target.short()));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_local_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.delete_local_branch_active(name) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Deleted branch '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.delete_tag_active(name) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Deleted tag '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_merge_into_head(&mut self, source: &str, cx: &mut Context<Self>) {
+        match self.workspace.merge_into_head_active(source) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Merged '{source}' into current branch"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_rebase_onto(&mut self, onto: &str, cx: &mut Context<Self>) {
+        match self.workspace.rebase_head_onto_active(onto) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Rebased current branch onto '{onto}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_cherry_pick(&mut self, target: CommitOid, cx: &mut Context<Self>) {
+        let short = target.short().to_string();
+        match self.workspace.cherry_pick_active(&target) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Cherry-picked {short}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_revert_commit(&mut self, target: CommitOid, cx: &mut Context<Self>) {
+        let short = target.short().to_string();
+        match self.workspace.revert_commit_active(&target) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Reverted commit {short}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn open_confirm_hard_reset_modal(
+        &mut self,
+        target: CommitOid,
+        subject: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::ConfirmHardReset { target, subject });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn trigger_reset_head(
+        &mut self,
+        target: CommitOid,
+        mode: ResetMode,
+        cx: &mut Context<Self>,
+    ) {
+        let short = target.short().to_string();
+        match self.workspace.reset_head_to_active(&target, mode) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Reset ({mode:?}) HEAD to {short}"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_abort_in_progress(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.abort_in_progress_active() {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some("Aborted in-progress operation".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_continue_in_progress(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.continue_in_progress_active() {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some("Completed in-progress operation".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn copy_text_to_clipboard(
+        &mut self,
+        value: String,
+        notice: &str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.status_notice = Some(notice.to_string());
+        cx.notify();
+    }
+
+    fn render_in_progress_banner(
+        &self,
+        theme: GpuiTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let op = self.workspace.active_tab()?.in_progress_op?;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1p5()
+                .bg(theme.bg_elevated)
+                .border_b_1()
+                .border_color(theme.git_warning)
+                .text_xs()
+                .child(
+                    div().text_color(theme.git_warning).child(format!(
+                        "{} in progress — resolve any conflicts & stage files, then Continue or Abort.",
+                        op.label()
+                    )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sequencer-continue-btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.accent_primary)
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.trigger_continue_in_progress(cx);
+                                }))
+                                .child("Continue"),
+                        )
+                        .child(
+                            div()
+                                .id("sequencer-abort-btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.bg_canvas)
+                                .border_1()
+                                .border_color(theme.git_deleted)
+                                .text_color(theme.git_deleted)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.trigger_abort_in_progress(cx);
+                                }))
+                                .child("Abort"),
+                        ),
+                ),
+        )
     }
 
     pub fn submit_add_remote(&mut self, cx: &mut Context<Self>) {
@@ -1361,10 +1754,12 @@ impl NiGiToShell {
 }
 
 impl Render for NiGiToShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.resolved_theme();
+        let win_size = window.viewport_size();
 
         let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1373,6 +1768,9 @@ impl Render for NiGiToShell {
             .child(render_tab_bar(self, theme, cx))
             .child(render_toolbar(self, self.workspace.active_tab(), theme, cx));
 
+        if let Some(in_prog_banner) = self.render_in_progress_banner(theme, cx) {
+            root = root.child(in_prog_banner);
+        }
         if let Some(progress_banner) = self.render_remote_progress_banner(theme, cx) {
             root = root.child(progress_banner);
         }
@@ -1414,6 +1812,23 @@ impl Render for NiGiToShell {
             root = root.child(render_welcome_view(self, theme, cx));
         }
 
-        root.child(render_status_bar(self.workspace.active_tab(), theme))
+        root = root.child(render_status_bar(self.workspace.active_tab(), theme));
+
+        if let Some(ref menu) = self.context_menu {
+            let active_branch = self
+                .workspace
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            root = root.child(render_commit_context_menu(
+                menu,
+                &active_branch,
+                win_size,
+                theme,
+                cx,
+            ));
+        }
+
+        root
     }
 }

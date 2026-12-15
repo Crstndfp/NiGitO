@@ -3,7 +3,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{PullStrategy, PushMode, RemoteTransport};
+use nigito_core::{CommitOid, PullStrategy, PushMode, RemoteTransport, ResetMode};
 use zeroize::Zeroizing;
 
 use crate::shell::NiGiToShell;
@@ -34,6 +34,25 @@ pub enum ActiveModal {
     SshHostKeyPrompt {
         host: String,
         detail: String,
+    },
+    CreateBranchAt {
+        name: String,
+        target: CommitOid,
+    },
+    CreateTagAt {
+        name: String,
+        message: String,
+        target: CommitOid,
+        active_field: u8,
+    },
+    ConfirmHardReset {
+        target: CommitOid,
+        subject: String,
+    },
+    BranchDropAction {
+        source_branch: String,
+        target_label: String,
+        target_ref: String,
     },
 }
 
@@ -675,6 +694,254 @@ pub fn render_active_modal(
                                     this.trust_ssh_host(&trust_host, cx);
                                 }))
                                 .child("Trust Host & Add to known_hosts"),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::CreateBranchAt { name, target } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Create & Checkout Branch at {}", target.short())),
+            )
+            .child(render_input_box(
+                "branch-at-name-input",
+                "NEW BRANCH NAME",
+                name.clone(),
+                "feature/from-commit",
+                name.is_empty(),
+                true,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("branch-at-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_create_branch_at_modal(cx);
+                            }))
+                            .child("Create & Checkout"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::CreateTagAt {
+            name,
+            message,
+            target,
+            active_field,
+        } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Create Tag at {}", target.short())),
+            )
+            .child(render_input_box(
+                "tag-name-input",
+                "TAG NAME",
+                name.clone(),
+                "v0.2.0",
+                name.is_empty(),
+                *active_field == 0,
+                0,
+                theme,
+                cx,
+            ))
+            .child(render_input_box(
+                "tag-msg-input",
+                "ANNOTATION MESSAGE (optional — leave empty for lightweight tag)",
+                message.clone(),
+                "Release notes summary",
+                message.is_empty(),
+                *active_field == 1,
+                1,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("tag-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_create_tag_at_modal(cx);
+                            }))
+                            .child("Create Tag"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::ConfirmHardReset { target, subject } => {
+            let reset_oid = target.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.git_deleted)
+                        .child(format!("Confirm Hard Reset to {}", target.short())),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.git_deleted)
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .child(subject.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child("Warning: `git reset --hard` discards all uncommitted staged and unstaged changes in tracked files. (Commit movement is recorded in reflog/UndoLedger)."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("confirm-hard-reset-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.git_deleted)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_reset_head(reset_oid.clone(), ResetMode::Hard, cx);
+                                }))
+                                .child("Reset --hard"),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::BranchDropAction {
+            source_branch,
+            target_label,
+            target_ref,
+        } => {
+            let active_branch = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            let src_for_merge = source_branch.clone();
+            let tgt_for_rebase = target_ref.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child(format!(
+                            "Dropped '{}' onto '{}'",
+                            source_branch, target_label
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(format!(
+                            "Active checked-out branch is '{active_branch}'. Choose how to integrate:"
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("drop-rebase-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_rebase_onto(&tgt_for_rebase, cx);
+                                }))
+                                .child(format!("Rebase '{active_branch}' onto '{target_label}'")),
+                        )
+                        .child(
+                            div()
+                                .id("drop-merge-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_merge_into_head(&src_for_merge, cx);
+                                }))
+                                .child(format!("Merge '{source_branch}' into '{active_branch}'")),
                         ),
                 )
                 .into_any_element()

@@ -1,11 +1,12 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
 use nigito_session::TabSession;
 
+use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
@@ -92,6 +93,13 @@ pub fn render_refs_sidebar(
                     format!("  {}", branch.name)
                 };
 
+                let drag_payload = DraggedBranch {
+                    branch_name: branch.name.clone(),
+                    accent: theme.accent_primary,
+                    bg: theme.bg_sidebar,
+                    text: theme.text_primary,
+                };
+
                 local_block = local_block.child(
                     div()
                         .id(("local-ref", idx))
@@ -110,6 +118,9 @@ pub fn render_refs_sidebar(
                         .hover(move |s| s.bg(theme.bg_hover))
                         .text_xs()
                         .cursor_pointer()
+                        .on_drag(drag_payload, |info, _pos, _win, cx| {
+                            cx.new(|_| info.clone())
+                        })
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
@@ -199,6 +210,12 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in remote_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let drag_payload = DraggedBranch {
+                    branch_name: branch.name.clone(),
+                    accent: theme.border_strong,
+                    bg: theme.bg_sidebar,
+                    text: theme.text_primary,
+                };
                 remote_block = remote_block.child(
                     div()
                         .id(("remote-ref", idx))
@@ -211,6 +228,9 @@ pub fn render_refs_sidebar(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .cursor_pointer()
+                        .on_drag(drag_payload, |info, _pos, _win, cx| {
+                            cx.new(|_| info.clone())
+                        })
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))

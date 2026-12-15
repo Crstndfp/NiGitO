@@ -1,13 +1,14 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    BorderStyle, Bounds, Context, Corners, Edges, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad,
-    size, uniform_list,
+    AppContext, BorderStyle, Bounds, Context, Corners, Edges, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, StatefulInteractiveElement,
+    Styled, Window, canvas, div, point, px, quad, size, uniform_list,
 };
 use nigito_core::{BranchRef, RefScope};
 use nigito_graph::GraphRow;
 use nigito_session::TabSession;
 
+use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
@@ -159,7 +160,9 @@ fn render_commit_graph_cell(row: GraphRow, col_width: f32, theme: GpuiTheme) -> 
 }
 
 /// Renders compact GitKraken/Linear-style branch & tag pills for a commit row (max 2 + `+N` badge).
+/// Local & Remote branch pills are draggable onto other commits/branches to Merge or Rebase.
 fn render_ref_pills(
+    commit_idx: usize,
     refs: &[BranchRef],
     lane_color_index: usize,
     theme: GpuiTheme,
@@ -173,7 +176,7 @@ fn render_ref_pills(
         .w(px(176.0))
         .overflow_hidden();
 
-    for branch in refs.iter().take(2) {
+    for (pill_ix, branch) in refs.iter().take(2).enumerate() {
         let prefix = match branch.scope {
             RefScope::Local if branch.is_head => "✓ ",
             RefScope::Local => "",
@@ -191,24 +194,39 @@ fn render_ref_pills(
             RefScope::Remote => theme.border_strong,
             RefScope::Tag => theme.git_modified,
         };
+        let text_color = if branch.is_head {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        };
 
-        strip = strip.child(
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
-                .text_xs()
-                .text_color(if branch.is_head {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
+        let is_draggable_branch = matches!(branch.scope, RefScope::Local | RefScope::Remote);
+        let drag_payload = DraggedBranch {
+            branch_name: branch.name.clone(),
+            accent: pill_border,
+            bg: theme.bg_sidebar,
+            text: theme.text_primary,
+        };
+
+        let pill = div()
+            .id(("graph-pill", commit_idx * 8 + pill_ix))
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .text_xs()
+            .text_color(text_color)
+            .whitespace_nowrap()
+            .when(is_draggable_branch, |el| {
+                el.cursor_move().on_drag(drag_payload, |info, _pos, _win, cx| {
+                    cx.new(|_| info.clone())
                 })
-                .whitespace_nowrap()
-                .child(label),
-        );
+            })
+            .child(label);
+
+        strip = strip.child(pill);
     }
 
     if refs.len() > 2 {
@@ -393,11 +411,34 @@ pub fn render_graph_viewport(
                             theme.bg_canvas
                         })
                         .hover(move |s| s.bg(theme.bg_hover))
+                        .drag_over::<DraggedBranch>(move |style, _dragged, _win, _cx| {
+                            style.bg(theme.accent_soft)
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &DraggedBranch, window, cx| {
+                            this.handle_branch_drop_on_commit(
+                                dragged.branch_name.clone(),
+                                commit_idx,
+                                window,
+                                cx,
+                            );
+                        }))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.close_context_menu(cx);
                             this.select_commit(commit_idx, cx);
                         }))
-                        .child(render_ref_pills(row_refs, graph_row.color_index, theme))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                this.open_commit_context_menu(commit_idx, event.position, cx);
+                            }),
+                        )
+                        .child(render_ref_pills(
+                            commit_idx,
+                            row_refs,
+                            graph_row.color_index,
+                            theme,
+                        ))
                         .child(render_commit_graph_cell(graph_row.clone(), col_w, theme))
                         .child(
                             div()
