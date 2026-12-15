@@ -4,8 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use crate::error::CoreResult;
 use crate::model::{
-    BranchRef, CommitOid, CommitPage, CommitPageRequest, CommitRequest, FileDiff, PullStrategy,
-    PushMode, RemoteInfo, RepositoryTab, StashEntry, WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest,
+    CreatePullRequestInput, DiffHunk, FileDiff, HostedRepo, InProgressOperation, PullRequestMergeMethod,
+    PullRequestSummary, PullStrategy, PushMode, RemoteInfo, RepositoryTab, ResetMode, StashEntry,
+    WorktreeStatus,
 };
 use crate::security::{RedactedSecret, SecurityFinding};
 
@@ -41,16 +43,26 @@ pub trait GitReadPort: Send + Sync {
         file_path: &Path,
         staged: bool,
     ) -> CoreResult<FileDiff>;
+    fn read_commit_files(&self, repo_path: &Path, oid: &CommitOid) -> CoreResult<Vec<ChangedFile>>;
+    fn read_commit_file_diff(
+        &self,
+        repo_path: &Path,
+        oid: &CommitOid,
+        file_path: &Path,
+    ) -> CoreResult<FileDiff>;
     fn list_stashes(&self, repo_path: &Path) -> CoreResult<Vec<StashEntry>>;
 }
 
-/// Whole-file staging and local commit operations (Phase 1 scope).
+/// Whole-file and hunk-level staging and local commit operations.
 pub trait GitStagingPort: Send + Sync {
     fn stage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
     fn stage_all(&self, repo_path: &Path) -> CoreResult<()>;
     fn unstage_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
     fn unstage_all(&self, repo_path: &Path) -> CoreResult<()>;
     fn discard_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+    fn stage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
+    fn unstage_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
+    fn discard_hunk(&self, repo_path: &Path, file_path: &Path, hunk: &DiffHunk) -> CoreResult<()>;
     fn create_commit(&self, repo_path: &Path, request: &CommitRequest) -> CoreResult<CommitOid>;
 }
 
@@ -65,6 +77,34 @@ pub trait GitStashPort: Send + Sync {
     fn stash_pop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
     fn stash_apply(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
     fn stash_drop(&self, repo_path: &Path, index: usize) -> CoreResult<()>;
+}
+
+/// Interactive Commit DAG mutations (Branch, Tag, Merge, Rebase, Cherry-Pick, Revert, Reset, Sequencer).
+pub trait GitHistoryPort: Send + Sync {
+    fn detect_in_progress(&self, repo_path: &Path) -> Option<InProgressOperation>;
+    fn create_branch_at(
+        &self,
+        repo_path: &Path,
+        branch_name: &str,
+        target: &CommitOid,
+        checkout: bool,
+    ) -> CoreResult<()>;
+    fn delete_local_branch(&self, repo_path: &Path, branch_name: &str, force: bool) -> CoreResult<()>;
+    fn create_tag_at(
+        &self,
+        repo_path: &Path,
+        tag_name: &str,
+        target: &CommitOid,
+        message: Option<&str>,
+    ) -> CoreResult<()>;
+    fn delete_tag(&self, repo_path: &Path, tag_name: &str) -> CoreResult<()>;
+    fn merge_into_head(&self, repo_path: &Path, source_ref_or_oid: &str) -> CoreResult<()>;
+    fn rebase_head_onto(&self, repo_path: &Path, onto_ref_or_oid: &str) -> CoreResult<()>;
+    fn cherry_pick_commit(&self, repo_path: &Path, target: &CommitOid) -> CoreResult<()>;
+    fn revert_commit(&self, repo_path: &Path, target: &CommitOid) -> CoreResult<()>;
+    fn reset_head_to(&self, repo_path: &Path, target: &CommitOid, mode: ResetMode) -> CoreResult<()>;
+    fn abort_in_progress(&self, repo_path: &Path, op: InProgressOperation) -> CoreResult<()>;
+    fn continue_in_progress(&self, repo_path: &Path, op: InProgressOperation) -> CoreResult<()>;
 }
 
 /// Remote network operations executed via sanitized `git` CLI subprocesses.
@@ -122,8 +162,34 @@ pub trait RepoSecurityAuditor: Send + Sync {
     fn audit_repo_config(&self, repo_path: &Path) -> CoreResult<Vec<SecurityFinding>>;
 }
 
-/// Phase 2 extension port (OCP) for hosting providers (GitHub, Azure DevOps, GitLab).
-/// Defined upfront so future Workspace Sync & Pull Requests plug in without modifying Phase 1 crates.
+/// Provider-agnostic extension port (OCP) for hosting providers (GitHub, Azure DevOps, GitLab).
+/// Enables Workspace Sync & Pull Requests without coupling core or UI crates to a single vendor.
 pub trait HostingProviderPort: Send + Sync {
     fn provider_name(&self) -> &'static str;
+
+    fn list_workspace_repos(&self, token: &RedactedSecret) -> CoreResult<Vec<HostedRepo>>;
+
+    fn list_pull_requests(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+    ) -> CoreResult<Vec<PullRequestSummary>>;
+
+    fn create_pull_request(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+        input: &CreatePullRequestInput,
+    ) -> CoreResult<PullRequestSummary>;
+
+    fn merge_pull_request(
+        &self,
+        token: &RedactedSecret,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        method: PullRequestMergeMethod,
+    ) -> CoreResult<()>;
 }

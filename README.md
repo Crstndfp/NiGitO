@@ -14,6 +14,13 @@ A fast, secure, native desktop Git client built in **Rust** with **GPUI 0.3**, c
   - **Async Cancellable Transfers**: Non-blocking `Clone`, `Fetch`, `Pull` (`Rebase` / `Merge` / `FF-Only`), `Push` (`Set Upstream` / `Normal` / `Force-With-Lease`), and remote management.
 - **`Stash / Pop` & Lossless `Undo / Redo`**: `reflog`-verified `UndoLedger` with `RemoteSafetyBarrier` protection after `Push`.
 
+## Phase 2 Capabilities
+
+- **Hunk-Level Staging & Side-by-Side Diff**: Per-hunk `Stage Hunk`, `Unstage Hunk`, and `Discard Hunk` (`git apply --cached` / `--reverse` via `stdin`), virtualized `Inline` | `Side-by-Side` Diff Viewer, and historical commit changed files with read-only diffs.
+- **Interactive Commit DAG**: Right-click floating context menu (`Checkout`, `Delete Branch`, `Create Branch/Tag`, `Merge`, `Rebase`, `Cherry-Pick`, `Revert`, `Reset Soft/Mixed/Hard...`, `Copy Full SHA`), native drag-and-drop branch pills across DAG & sidebar, and an In-Progress Sequencer Banner (`Continue` / `Abort`).
+- **Integrated `ed25519` SSH Key Manager**: Discover `~/.ssh/` and NiGiTo-managed `~/.config/nigito/ssh/` (`0700`/`0600`) keys, generate new `ed25519` keypairs with zero-argv passphrase encryption over `0700` Unix-socket `SSH_ASKPASS`, store passphrases in OS Keyring, bind keys globally or per-repository, copy `.pub`, and test SSH connectivity asynchronously.
+- **GitHub Workspaces & Pull Requests (`HostingProviderPort`)**: Zero-argv GitHub REST API v3 client (`curl --proto '=https' --tlsv1.2 --config -` via `stdin`), workspace repository sync modal with 1-click `Open Tab` / `Clone SSH` / `Clone HTTPS`, collapsible `PULL REQUESTS` sidebar section, and full PR Inspector (`Checkout PR Locally`, `Squash`/`Merge`/`Rebase`, `Create PR`, `Copy URL`).
+
 ## Architecture (Hexagonal Cargo Workspace)
 
 - `crates/nigito-core`: Pure domain models, value objects, segregated SOLID ports (traits), errors, `UndoLedger`, and semantic Light/Dark `ThemeTokens`.

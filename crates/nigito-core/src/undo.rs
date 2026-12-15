@@ -8,12 +8,29 @@ use crate::model::CommitOid;
 pub enum UndoActionKind {
     Commit,
     AmendCommit,
-    CheckoutBranch { from_branch: String, to_branch: String },
-    StashPush { stash_message: String },
-    StashPop { stash_message: String },
+    CheckoutBranch {
+        from_branch: String,
+        to_branch: String,
+    },
+    StashPush {
+        stash_message: String,
+    },
+    StashPop {
+        stash_message: String,
+    },
     LocalReset,
+    /// Merge, Rebase, Cherry-Pick, or Revert head transition restored cleanly via `git reset --keep`.
+    HistoryMutation {
+        operation: String,
+    },
+    CreateTag {
+        tag_name: String,
+        target: CommitOid,
+    },
     /// Irreversible shared-history action (e.g., `git push`) acting as a safety barrier.
-    RemoteSafetyBarrier { operation: String },
+    RemoteSafetyBarrier {
+        operation: String,
+    },
 }
 
 /// Snapshot entry representing a single reversible state transition.

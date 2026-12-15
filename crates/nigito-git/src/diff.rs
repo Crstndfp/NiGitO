@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use nigito_core::{
-    ChangedFile, CoreError, CoreResult, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus,
-    FileDiff, WorktreeStatus,
+    ChangedFile, CommitOid, CoreError, CoreResult, DiffHunk, DiffLine, DiffLineKind,
+    FileChangeStatus, FileDiff, WorktreeStatus,
 };
 
 use crate::command::{extract_stderr, run_git};
@@ -282,6 +282,148 @@ fn parse_hunk_start_lines(header: &str) -> (u32, u32) {
     };
 
     (parse_start(old_part, '-'), parse_start(new_part, '+'))
+}
+
+/// Reconstructs a minimal, valid unified diff patch containing a single `DiffHunk`
+/// suitable for piping via stdin to `git apply --cached` / `git apply --reverse`.
+#[must_use]
+pub fn build_single_hunk_patch(file_path: &Path, hunk: &DiffHunk) -> String {
+    let rel = file_path.to_string_lossy().replace('\\', "/");
+    let mut patch = String::new();
+    patch.push_str(&format!("--- a/{rel}\n+++ b/{rel}\n{}\n", hunk.header));
+
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Context => {
+                patch.push(' ');
+                patch.push_str(&line.content);
+                patch.push('\n');
+            }
+            DiffLineKind::Addition => {
+                patch.push('+');
+                patch.push_str(&line.content);
+                patch.push('\n');
+            }
+            DiffLineKind::Deletion => {
+                patch.push('-');
+                patch.push_str(&line.content);
+                patch.push('\n');
+            }
+            DiffLineKind::HunkHeader => {}
+        }
+    }
+
+    patch
+}
+
+/// Reads the list of files changed by a historical commit (including root & merge commits via `--root -m --first-parent`).
+pub fn read_commit_changed_files(repo_path: &Path, oid: &CommitOid) -> CoreResult<Vec<ChangedFile>> {
+    let output = run_git(
+        repo_path,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-m",
+            "--first-parent",
+            "-r",
+            "--name-status",
+            "-z",
+            oid.as_str(),
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::GitReadFailed(format!(
+            "git diff-tree failed for {}: {}",
+            oid.short(),
+            extract_stderr(&output)
+        )));
+    }
+
+    Ok(parse_name_status_z(&output.stdout))
+}
+
+/// Parses NUL-delimited `git diff-tree --name-status -z` output into `Vec<ChangedFile>`.
+#[must_use]
+pub fn parse_name_status_z(raw: &[u8]) -> Vec<ChangedFile> {
+    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    let mut files = Vec::new();
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let code_bytes = tokens[i];
+        let Some(&first) = code_bytes.first() else {
+            i += 1;
+            continue;
+        };
+
+        if matches!(first, b'R' | b'C') {
+            if i + 2 < tokens.len() {
+                let old_path = PathBuf::from(String::from_utf8_lossy(tokens[i + 1]).into_owned());
+                let new_path = PathBuf::from(String::from_utf8_lossy(tokens[i + 2]).into_owned());
+                files.push(ChangedFile {
+                    path: new_path,
+                    old_path: Some(old_path),
+                    status: FileChangeStatus::Renamed,
+                    is_binary: false,
+                });
+            }
+            i += 3;
+            continue;
+        }
+
+        if let Some(status) = map_status_code(first)
+            && i + 1 < tokens.len()
+        {
+            let path = PathBuf::from(String::from_utf8_lossy(tokens[i + 1]).into_owned());
+            files.push(ChangedFile {
+                path,
+                old_path: None,
+                status,
+                is_binary: false,
+            });
+            i += 2;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+/// Reads the unified diff of a single file within a historical commit.
+pub fn read_commit_file_inline_diff(
+    repo_path: &Path,
+    oid: &CommitOid,
+    file_path: &Path,
+) -> CoreResult<FileDiff> {
+    let path_str = file_path.to_string_lossy();
+    let output = run_git(
+        repo_path,
+        &[
+            "show",
+            "--first-parent",
+            "--pretty=format:",
+            "--unified=3",
+            "--no-ext-diff",
+            oid.as_str(),
+            "--",
+            &path_str,
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::GitReadFailed(format!(
+            "git show diff failed for {} ({}): {}",
+            oid.short(),
+            file_path.display(),
+            extract_stderr(&output)
+        )));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_unified_diff(file_path, &text))
 }
 
 #[cfg(test)]

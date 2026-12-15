@@ -3,6 +3,7 @@
 //! Multi-tab repository session lifecycle, workspace persistence,
 //! paginated commit graph caching, staging/diff state, remotes, stashes, and Undo/Redo orchestration.
 
+pub mod diff_layout;
 pub mod settings;
 pub mod tree_view;
 
@@ -11,20 +12,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nigito_core::{
-    BranchRef, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult, FileDiff,
-    FileListViewMode, GitReadPort, GitRemotePort, GitStagingPort, GitStashPort, PullStrategy,
-    PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor, RepositoryTab,
-    SecretStore, SecurityFinding, StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger,
-    WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult,
+    DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitHistoryPort, GitReadPort,
+    GitRemotePort, GitStagingPort, GitStashPort, HostedRepo, InProgressOperation,
+    PullRequestSummary, PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId,
+    RepoSecurityAuditor, RepositoryTab, ResetMode, SecretStore, SecurityFinding, SshKeyInfo,
+    StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
 };
 use nigito_git::{
-    GixGitReader, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash, checkout_branch,
-    create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
-    validate_local_git_repository,
+    GixGitReader, SanitizedGitHistory, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash,
+    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
+    parse_github_owner_repo, validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
-use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore};
+use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore, SshKeyManager};
 
+pub use diff_layout::{
+    InlineDiffRow, SideBySideCell, SideBySideRow, build_inline_rows, build_side_by_side_rows,
+    diff_line_stats,
+};
 pub use settings::{AppSettings, JsonFileSettingsStore, MAX_RECENT_REPOS, SettingsStore};
 pub use tree_view::{FileTreeRow, build_file_tree_rows};
 
@@ -44,14 +50,20 @@ pub struct TabSession {
     pub refs: Vec<BranchRef>,
     pub remotes: Vec<RemoteInfo>,
     pub stashes: Vec<StashEntry>,
+    pub pull_requests: Vec<PullRequestSummary>,
+    pub selected_pr_number: Option<u64>,
     pub refs_by_commit: HashMap<CommitOid, Vec<BranchRef>>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
     pub has_more_commits: bool,
     pub worktree_status: WorktreeStatus,
-    /// `(file_path, is_staged)` currently open in the center Inline Diff viewer.
-    pub selected_diff_target: Option<(PathBuf, bool)>,
+    pub in_progress_op: Option<InProgressOperation>,
+    pub diff_view_mode: DiffViewMode,
+    /// `(file_path, source)` currently open in the center Diff viewer (worktree or historical commit).
+    pub selected_diff_target: Option<(PathBuf, DiffSource)>,
     pub selected_diff: Option<FileDiff>,
+    /// Files changed by the currently selected historical commit (`selected_commit_index = Some(_)`).
+    pub selected_commit_files: Vec<ChangedFile>,
     pub commit_summary: String,
     pub commit_description: String,
     pub commit_amend: bool,
@@ -61,6 +73,7 @@ pub struct TabSession {
     pub remote_expanded: bool,
     pub tags_expanded: bool,
     pub stashes_expanded: bool,
+    pub prs_expanded: bool,
     pub refs_filter: String,
     pub graph_error: Option<String>,
 }
@@ -78,13 +91,18 @@ impl TabSession {
             refs: Vec::new(),
             remotes: Vec::new(),
             stashes: Vec::new(),
+            pull_requests: Vec::new(),
+            selected_pr_number: None,
             refs_by_commit: HashMap::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
             has_more_commits: false,
             worktree_status: WorktreeStatus::default(),
+            in_progress_op: None,
+            diff_view_mode: DiffViewMode::Inline,
             selected_diff_target: None,
             selected_diff: None,
+            selected_commit_files: Vec::new(),
             commit_summary: String::new(),
             commit_description: String::new(),
             commit_amend: false,
@@ -94,6 +112,7 @@ impl TabSession {
             remote_expanded: true,
             tags_expanded: false,
             stashes_expanded: true,
+            prs_expanded: true,
             refs_filter: String::new(),
             graph_error: None,
         }
@@ -140,30 +159,40 @@ impl TabSession {
 
     /// Refreshes working-tree unstaged/staged status and updates the currently open inline diff if any.
     pub fn refresh_worktree(&mut self, reader: &dyn GitReadPort) -> bool {
+        let new_op = SanitizedGitHistory::new().detect_in_progress(&self.tab.root_path);
+        let op_changed = new_op != self.in_progress_op;
+        self.in_progress_op = new_op;
+
         let Ok(new_status) = reader.read_worktree_status(&self.tab.root_path) else {
-            return false;
+            return op_changed;
         };
 
-        let changed = new_status != self.worktree_status;
+        let changed = op_changed || (new_status != self.worktree_status);
         self.tab.wip_count = new_status.total_changes();
         self.worktree_status = new_status;
 
-        if let Some((path, staged)) = self.selected_diff_target.clone() {
-            let still_present = if staged {
-                self.worktree_status.staged.iter().any(|f| f.path == path)
-            } else {
-                self.worktree_status.unstaged.iter().any(|f| f.path == path)
-            };
+        if let Some((path, source)) = self.selected_diff_target.clone() {
+            match source {
+                DiffSource::WorktreeStaged | DiffSource::WorktreeUnstaged => {
+                    let staged = matches!(source, DiffSource::WorktreeStaged);
+                    let still_present = if staged {
+                        self.worktree_status.staged.iter().any(|f| f.path == path)
+                    } else {
+                        self.worktree_status.unstaged.iter().any(|f| f.path == path)
+                    };
 
-            if still_present {
-                if changed {
-                    self.selected_diff = reader
-                        .read_file_inline_diff(&self.tab.root_path, &path, staged)
-                        .ok();
+                    if still_present {
+                        if changed {
+                            self.selected_diff = reader
+                                .read_file_inline_diff(&self.tab.root_path, &path, staged)
+                                .ok();
+                        }
+                    } else {
+                        self.selected_diff_target = None;
+                        self.selected_diff = None;
+                    }
                 }
-            } else {
-                self.selected_diff_target = None;
-                self.selected_diff = None;
+                DiffSource::Commit(_) => {}
             }
         }
 
@@ -177,10 +206,37 @@ impl TabSession {
         staged: bool,
     ) -> CoreResult<()> {
         let diff = reader.read_file_inline_diff(&self.tab.root_path, &file_path, staged)?;
-        self.selected_diff_target = Some((file_path, staged));
+        let source = if staged {
+            DiffSource::WorktreeStaged
+        } else {
+            DiffSource::WorktreeUnstaged
+        };
+        self.selected_diff_target = Some((file_path, source));
         self.selected_diff = Some(diff);
         self.selected_commit_index = None;
         Ok(())
+    }
+
+    pub fn open_commit_file_diff(
+        &mut self,
+        reader: &dyn GitReadPort,
+        oid: CommitOid,
+        file_path: PathBuf,
+    ) -> CoreResult<()> {
+        let diff = reader.read_commit_file_diff(&self.tab.root_path, &oid, &file_path)?;
+        self.selected_diff_target = Some((file_path, DiffSource::Commit(oid)));
+        self.selected_diff = Some(diff);
+        Ok(())
+    }
+
+    pub fn load_selected_commit_files(&mut self, reader: &dyn GitReadPort) {
+        let Some(oid) = self.selected_commit().map(|c| c.oid.clone()) else {
+            self.selected_commit_files.clear();
+            return;
+        };
+        self.selected_commit_files = reader
+            .read_commit_files(&self.tab.root_path, &oid)
+            .unwrap_or_default();
     }
 
     pub fn clear_inline_diff(&mut self) {
@@ -283,6 +339,26 @@ impl TabSession {
             self.remotes.first().map(|r| r.name.clone())
         }
     }
+
+    /// Resolves `(owner, repo)` if any configured remote points to `github.com` (preferring `origin`).
+    #[must_use]
+    pub fn github_owner_repo(&self) -> Option<(String, String)> {
+        if let Some(origin) = self.remotes.iter().find(|r| r.name == "origin")
+            && let Some(parsed) = parse_github_owner_repo(&origin.fetch_url)
+        {
+            return Some(parsed);
+        }
+        self.remotes
+            .iter()
+            .find_map(|r| parse_github_owner_repo(&r.fetch_url))
+    }
+
+    /// Returns the currently selected pull request in this tab, if still present.
+    #[must_use]
+    pub fn selected_pull_request(&self) -> Option<&PullRequestSummary> {
+        let number = self.selected_pr_number?;
+        self.pull_requests.iter().find(|pr| pr.number == number)
+    }
 }
 
 /// Manages open repository tabs, OS secret vault, MRU recent repositories, and workspace preferences.
@@ -293,6 +369,10 @@ pub struct WorkspaceManager {
     recent_repos: Vec<PathBuf>,
     theme_mode: ThemeMode,
     secret_store: Arc<OsSecretStore>,
+    ssh_key_manager: SshKeyManager,
+    default_ssh_key: Option<PathBuf>,
+    repo_ssh_keys: HashMap<PathBuf, PathBuf>,
+    github_workspace_repos: Vec<HostedRepo>,
 }
 
 impl Default for WorkspaceManager {
@@ -310,12 +390,120 @@ impl WorkspaceManager {
             recent_repos: Vec::new(),
             theme_mode: ThemeMode::Dark,
             secret_store: Arc::new(OsSecretStore::new()),
+            ssh_key_manager: SshKeyManager::for_default_locations(),
+            default_ssh_key: None,
+            repo_ssh_keys: HashMap::new(),
+            github_workspace_repos: Vec::new(),
         }
     }
 
     #[must_use]
+    pub fn github_workspace_repos(&self) -> &[HostedRepo] {
+        &self.github_workspace_repos
+    }
+
+    pub fn set_github_workspace_repos(&mut self, repos: Vec<HostedRepo>) {
+        self.github_workspace_repos = repos;
+    }
+
+    /// Retrieves the stored GitHub Personal Access Token from the OS keyring, if any.
+    pub fn github_pat(&self) -> CoreResult<Option<RedactedSecret>> {
+        Ok(self
+            .secret_store
+            .retrieve_host_credentials("github.com")?
+            .map(|(_, secret)| secret))
+    }
+
+    /// Updates cached pull requests for the active tab, clearing selection if the selected PR disappeared.
+    pub fn set_active_pull_requests(&mut self, prs: Vec<PullRequestSummary>) {
+        if let Some(session) = self.active_tab_mut() {
+            session.pull_requests = prs;
+            if let Some(sel) = session.selected_pr_number
+                && !session.pull_requests.iter().any(|pr| pr.number == sel)
+            {
+                session.selected_pr_number = None;
+            }
+        }
+    }
+
+    /// Resolves the effective SSH identity file for `repo_path` (per-repo override -> global default -> None = system ssh-agent).
+    #[must_use]
+    pub fn effective_ssh_key_for_repo(&self, repo_path: Option<&Path>) -> Option<PathBuf> {
+        if let Some(path) = repo_path
+            && let Some(bound) = self.repo_ssh_keys.get(path)
+            && bound.is_file()
+        {
+            return Some(bound.clone());
+        }
+        self.default_ssh_key.clone().filter(|p| p.is_file())
+    }
+
+    #[must_use]
+    pub fn active_repo_ssh_binding(&self) -> Option<&PathBuf> {
+        self.active_tab()
+            .and_then(|s| self.repo_ssh_keys.get(&s.tab.root_path))
+    }
+
+    #[must_use]
+    pub fn default_ssh_key(&self) -> Option<&PathBuf> {
+        self.default_ssh_key.as_ref()
+    }
+
+    pub fn set_default_ssh_key(&mut self, key_path: Option<PathBuf>) {
+        self.default_ssh_key = key_path;
+    }
+
+    pub fn set_active_repo_ssh_key(&mut self, key_path: Option<PathBuf>) {
+        let Some(repo_root) = self.active_tab().map(|s| s.tab.root_path.clone()) else {
+            return;
+        };
+        match key_path {
+            Some(path) => {
+                self.repo_ssh_keys.insert(repo_root, path);
+            }
+            None => {
+                self.repo_ssh_keys.remove(&repo_root);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn list_ssh_keys(&self) -> Vec<SshKeyInfo> {
+        self.ssh_key_manager.list_keys(Some(&self.secret_store))
+    }
+
+    pub fn generate_ed25519_ssh_key(
+        &self,
+        name: &str,
+        comment: &str,
+        passphrase: &str,
+    ) -> CoreResult<SshKeyInfo> {
+        let pass_opt = (!passphrase.is_empty()).then(|| RedactedSecret::new(passphrase));
+        self.ssh_key_manager.generate_ed25519_key(
+            name,
+            comment,
+            pass_opt.as_ref(),
+            Some(&self.secret_store),
+            None,
+        )
+    }
+
+    pub fn delete_managed_ssh_key(&mut self, key_name: &str) -> CoreResult<()> {
+        let target_path = self.ssh_key_manager.managed_dir().join(key_name.trim());
+        self.ssh_key_manager
+            .delete_managed_key(key_name, Some(&self.secret_store))?;
+        if self.default_ssh_key.as_deref() == Some(target_path.as_path()) {
+            self.default_ssh_key = None;
+        }
+        self.repo_ssh_keys.retain(|_, v| v != &target_path);
+        Ok(())
+    }
+
+    #[must_use]
     pub fn remote_adapter(&self) -> SanitizedGitRemote {
-        SanitizedGitRemote::new(Arc::clone(&self.secret_store))
+        let active_root = self.active_tab().map(|s| s.tab.root_path.as_path());
+        let ssh_key = self.effective_ssh_key_for_repo(active_root);
+        SanitizedGitRemote::new(Arc::clone(&self.secret_store)).with_ssh_identity_file(ssh_key)
     }
 
     #[must_use]
@@ -356,6 +544,8 @@ impl WorkspaceManager {
 
     pub fn restore_from_settings(&mut self, settings: &AppSettings) {
         self.theme_mode = settings.theme_mode;
+        self.default_ssh_key = settings.default_ssh_key.clone();
+        self.repo_ssh_keys = settings.repo_ssh_keys.clone();
         self.recent_repos = settings
             .recent_repos
             .iter()
@@ -389,6 +579,8 @@ impl WorkspaceManager {
                 .collect(),
             active_repo: self.active_tab().map(|s| s.tab.root_path.clone()),
             recent_repos: self.recent_repos.clone(),
+            default_ssh_key: self.default_ssh_key.clone(),
+            repo_ssh_keys: self.repo_ssh_keys.clone(),
         }
     }
 
@@ -691,10 +883,309 @@ impl WorkspaceManager {
         session.open_inline_diff(&GixGitReader::new(), path, staged)
     }
 
+    pub fn select_commit_active(&mut self, commit_idx: usize) {
+        if let Some(session) = self.active_tab_mut() {
+            session.clear_inline_diff();
+            session.selected_commit_index = Some(commit_idx);
+            session.load_selected_commit_files(&GixGitReader::new());
+        }
+    }
+
+    pub fn select_commit_diff_file_active(&mut self, path: PathBuf) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(oid) = session.selected_commit().map(|c| c.oid.clone()) else {
+            return Ok(());
+        };
+        session.open_commit_file_diff(&GixGitReader::new(), oid, path)
+    }
+
+    pub fn stage_hunk_active(&mut self, hunk_index: usize) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let (Some((path, DiffSource::WorktreeUnstaged)), Some(diff)) =
+            (session.selected_diff_target.clone(), session.selected_diff.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(hunk) = diff.hunks.get(hunk_index).cloned() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().stage_hunk(&session.tab.root_path, &path, &hunk)?;
+        let reader = GixGitReader::new();
+        session.refresh_worktree(&reader);
+        // Re-read the active diff immediately so remaining hunks update in place.
+        if session.worktree_status.unstaged.iter().any(|f| f.path == path) {
+            session.selected_diff = reader
+                .read_file_inline_diff(&session.tab.root_path, &path, false)
+                .ok();
+        }
+        Ok(())
+    }
+
+    pub fn unstage_hunk_active(&mut self, hunk_index: usize) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let (Some((path, DiffSource::WorktreeStaged)), Some(diff)) =
+            (session.selected_diff_target.clone(), session.selected_diff.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(hunk) = diff.hunks.get(hunk_index).cloned() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().unstage_hunk(&session.tab.root_path, &path, &hunk)?;
+        let reader = GixGitReader::new();
+        session.refresh_worktree(&reader);
+        if session.worktree_status.staged.iter().any(|f| f.path == path) {
+            session.selected_diff = reader
+                .read_file_inline_diff(&session.tab.root_path, &path, true)
+                .ok();
+        }
+        Ok(())
+    }
+
+    pub fn discard_hunk_active(&mut self, hunk_index: usize) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let (Some((path, DiffSource::WorktreeUnstaged)), Some(diff)) =
+            (session.selected_diff_target.clone(), session.selected_diff.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(hunk) = diff.hunks.get(hunk_index).cloned() else {
+            return Ok(());
+        };
+        SanitizedGitStaging::new().discard_hunk(&session.tab.root_path, &path, &hunk)?;
+        let reader = GixGitReader::new();
+        session.refresh_worktree(&reader);
+        if session.worktree_status.unstaged.iter().any(|f| f.path == path) {
+            session.selected_diff = reader
+                .read_file_inline_diff(&session.tab.root_path, &path, false)
+                .ok();
+        }
+        Ok(())
+    }
+
     pub fn clear_diff_active(&mut self) {
         if let Some(session) = self.active_tab_mut() {
             session.clear_inline_diff();
         }
+    }
+
+    // --- Hito 2.2: Interactive Commit DAG Mutations ---
+
+    pub fn create_branch_at_active(
+        &mut self,
+        branch_name: &str,
+        target: &CommitOid,
+        checkout: bool,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let prev_branch = session.tab.active_branch.clone();
+        let before_head = session.current_head_oid();
+        SanitizedGitHistory::new().create_branch_at(
+            &session.tab.root_path,
+            branch_name,
+            target,
+            checkout,
+        )?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        if checkout {
+            let after_head = session.current_head_oid();
+            session.undo_ledger.record(UndoEntry {
+                description: format!("Create & checkout {}", branch_name.trim()),
+                kind: UndoActionKind::CheckoutBranch {
+                    from_branch: prev_branch,
+                    to_branch: branch_name.trim().to_string(),
+                },
+                before_head,
+                after_head,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn delete_local_branch_active(&mut self, branch_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().delete_local_branch(&session.tab.root_path, branch_name, false)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn create_tag_at_active(
+        &mut self,
+        tag_name: &str,
+        target: &CommitOid,
+        message: Option<&str>,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let head = session.current_head_oid();
+        SanitizedGitHistory::new().create_tag_at(
+            &session.tab.root_path,
+            tag_name,
+            target,
+            message,
+        )?;
+        let clean_tag = tag_name.trim().to_string();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Create tag {clean_tag}"),
+            kind: UndoActionKind::CreateTag {
+                tag_name: clean_tag,
+                target: target.clone(),
+            },
+            before_head: head.clone(),
+            after_head: head,
+        });
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn delete_tag_active(&mut self, tag_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().delete_tag(&session.tab.root_path, tag_name)?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn merge_into_head_active(&mut self, source_ref_or_oid: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().merge_into_head(&session.tab.root_path, source_ref_or_oid);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Merge '{source_ref_or_oid}'"),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("merge {source_ref_or_oid}"),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn rebase_head_onto_active(&mut self, onto_ref_or_oid: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().rebase_head_onto(&session.tab.root_path, onto_ref_or_oid);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Rebase onto '{onto_ref_or_oid}'"),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("rebase {onto_ref_or_oid}"),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn cherry_pick_active(&mut self, target: &CommitOid) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().cherry_pick_commit(&session.tab.root_path, target);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Cherry-pick {}", target.short()),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("cherry-pick {}", target.short()),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn revert_commit_active(&mut self, target: &CommitOid) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        let res = SanitizedGitHistory::new().revert_commit(&session.tab.root_path, target);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res?;
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Revert {}", target.short()),
+            kind: UndoActionKind::HistoryMutation {
+                operation: format!("revert {}", target.short()),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn reset_head_to_active(&mut self, target: &CommitOid, mode: ResetMode) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let before_head = session.current_head_oid();
+        SanitizedGitHistory::new().reset_head_to(&session.tab.root_path, target, mode)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Reset ({mode:?}) to {}", target.short()),
+            kind: UndoActionKind::LocalReset,
+            before_head,
+            after_head,
+        });
+        Ok(())
+    }
+
+    pub fn abort_in_progress_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(op) = session.in_progress_op else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().abort_in_progress(&session.tab.root_path, op)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn continue_in_progress_active(&mut self) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(op) = session.in_progress_op else {
+            return Ok(());
+        };
+        let res = SanitizedGitHistory::new().continue_in_progress(&session.tab.root_path, op);
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        res
     }
 
     pub fn push_tab(&mut self, tab: RepositoryTab) -> usize {
@@ -814,6 +1305,27 @@ mod tests {
             _repo_path: &Path,
             file_path: &Path,
             _staged: bool,
+        ) -> CoreResult<FileDiff> {
+            Ok(FileDiff {
+                path: file_path.to_path_buf(),
+                is_binary: false,
+                hunks: Vec::new(),
+            })
+        }
+
+        fn read_commit_files(
+            &self,
+            _repo_path: &Path,
+            _oid: &CommitOid,
+        ) -> CoreResult<Vec<ChangedFile>> {
+            Ok(Vec::new())
+        }
+
+        fn read_commit_file_diff(
+            &self,
+            _repo_path: &Path,
+            _oid: &CommitOid,
+            file_path: &Path,
         ) -> CoreResult<FileDiff> {
             Ok(FileDiff {
                 path: file_path.to_path_buf(),
@@ -950,5 +1462,65 @@ mod tests {
         session.refs_filter = "origin".to_string();
         assert_eq!(session.filtered_refs(RefScope::Local).len(), 0);
         assert_eq!(session.filtered_refs(RefScope::Remote).len(), 1);
+    }
+
+    #[test]
+    fn detects_github_owner_repo_and_tracks_selected_pull_request() {
+        let mut manager = WorkspaceManager::new();
+        manager.push_tab(sample_tab("NiGiTo"));
+
+        {
+            let session = manager.active_tab_mut().expect("active tab");
+            session.remotes = vec![
+                RemoteInfo {
+                    name: "upstream".to_string(),
+                    fetch_url: "https://github.com/org-a/upstream-repo.git".to_string(),
+                    push_url: Some("https://github.com/org-a/upstream-repo.git".to_string()),
+                    transport: nigito_core::RemoteTransport::Https,
+                    health_warning: None,
+                },
+                RemoteInfo {
+                    name: "origin".to_string(),
+                    fetch_url: "git@github.com:cflores/NiGiTo.git".to_string(),
+                    push_url: Some("git@github.com:cflores/NiGiTo.git".to_string()),
+                    transport: nigito_core::RemoteTransport::Ssh,
+                    health_warning: None,
+                },
+            ];
+            assert_eq!(
+                session.github_owner_repo(),
+                Some(("cflores".to_string(), "NiGiTo".to_string()))
+            );
+            session.selected_pr_number = Some(42);
+        }
+
+        let pr = PullRequestSummary {
+            number: 42,
+            title: "Add GitHub Workspace sync".to_string(),
+            body: Some("Implements HostingProviderPort".to_string()),
+            state: nigito_core::PullRequestState::Open,
+            is_draft: false,
+            author: "cflores".to_string(),
+            head_branch: "feature/002-phase2-core".to_string(),
+            base_branch: "develop".to_string(),
+            html_url: "https://github.com/cflores/NiGiTo/pull/42".to_string(),
+        };
+        manager.set_active_pull_requests(vec![pr]);
+        assert_eq!(
+            manager
+                .active_tab()
+                .and_then(TabSession::selected_pull_request)
+                .map(|p| p.number),
+            Some(42)
+        );
+
+        // Clearing PR list automatically clears stale selection.
+        manager.set_active_pull_requests(Vec::new());
+        assert!(
+            manager
+                .active_tab()
+                .and_then(TabSession::selected_pull_request)
+                .is_none()
+        );
     }
 }

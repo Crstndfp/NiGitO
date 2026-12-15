@@ -4,9 +4,9 @@ use std::path::Path;
 use gix::bstr::ByteSlice;
 use gix::revision::walk::Sorting;
 use nigito_core::{
-    BranchRef, CommitOid, CommitPage, CommitPageRequest, CommitSummary, CoreError, CoreResult,
-    FileDiff, GitReadPort, RefScope, RemoteInfo, RemoteTransport, RepositoryTab, Signature,
-    StashEntry, WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitSummary, CoreError,
+    CoreResult, FileDiff, GitReadPort, RefScope, RemoteInfo, RemoteTransport, RepositoryTab,
+    Signature, StashEntry, WorktreeStatus,
 };
 use nigito_security::redact_url_credentials;
 
@@ -335,6 +335,19 @@ impl GitReadPort for GixGitReader {
         staged: bool,
     ) -> CoreResult<FileDiff> {
         crate::diff::read_inline_diff(repo_path, file_path, staged)
+    }
+
+    fn read_commit_files(&self, repo_path: &Path, oid: &CommitOid) -> CoreResult<Vec<ChangedFile>> {
+        crate::diff::read_commit_changed_files(repo_path, oid)
+    }
+
+    fn read_commit_file_diff(
+        &self,
+        repo_path: &Path,
+        oid: &CommitOid,
+        file_path: &Path,
+    ) -> CoreResult<FileDiff> {
+        crate::diff::read_commit_file_inline_diff(repo_path, oid, file_path)
     }
 
     fn list_stashes(&self, repo_path: &Path) -> CoreResult<Vec<StashEntry>> {

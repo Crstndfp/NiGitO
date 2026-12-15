@@ -6,6 +6,7 @@
 
 pub mod command;
 pub mod diff;
+pub mod github;
 pub mod history;
 pub mod reader;
 pub mod remote;
@@ -16,9 +17,11 @@ use std::path::Path;
 
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
 
+pub use github::{GitHubProvider, checkout_github_pr, parse_github_owner_repo};
+
 pub use history::{
-    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
-    validate_branch_name,
+    SanitizedGitHistory, checkout_branch, create_and_checkout_branch, execute_redo_on_repo,
+    execute_undo_on_repo, validate_branch_name, validate_tag_name,
 };
 pub use reader::GixGitReader;
 pub use remote::SanitizedGitRemote;

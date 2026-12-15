@@ -195,12 +195,16 @@ impl EphemeralAskpassSession {
         &self.dir_path
     }
 
-    /// Environment variable overrides injected solely into the child `git` remote process.
+    /// Environment variable overrides injected into a child `git` or `ssh` process.
+    /// Supports both HTTPS (`GIT_ASKPASS`) and passphrase-protected SSH keys (`SSH_ASKPASS`).
     /// Notice: NO secret value is present in these environment variables!
     #[must_use]
     pub fn git_env_pairs(&self) -> Vec<(&'static str, String)> {
+        let exe = self.askpass_exe.to_string_lossy().into_owned();
         vec![
-            ("GIT_ASKPASS", self.askpass_exe.to_string_lossy().into_owned()),
+            ("GIT_ASKPASS", exe.clone()),
+            ("SSH_ASKPASS", exe),
+            ("SSH_ASKPASS_REQUIRE", "force".to_string()),
             ("GIT_TERMINAL_PROMPT", "0".to_string()),
             ("GCM_INTERACTIVE", "never".to_string()),
             (ENV_ASKPASS_SOCK, self.sock_path.to_string_lossy().into_owned()),

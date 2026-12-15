@@ -9,6 +9,7 @@
 
 pub mod askpass;
 pub mod ssh_guard;
+pub mod ssh_keys;
 pub mod vault;
 
 use std::path::Path;
@@ -22,6 +23,9 @@ pub use askpass::{
 pub use ssh_guard::{
     RemoteFailureKind, classify_remote_stderr, extract_ssh_host, is_safe_hostname,
     trust_and_append_ssh_host_key,
+};
+pub use ssh_keys::{
+    SshKeyManager, build_git_ssh_command, normalize_ssh_test_target, validate_key_filename,
 };
 pub use vault::{InMemorySecretStore, OsSecretStore, extract_https_host};
 

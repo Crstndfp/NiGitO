@@ -3,7 +3,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{PullStrategy, PushMode, RemoteTransport};
+use nigito_core::{CommitOid, PullStrategy, PushMode, RemoteTransport, ResetMode};
 use zeroize::Zeroizing;
 
 use crate::shell::NiGiToShell;
@@ -34,6 +34,42 @@ pub enum ActiveModal {
     SshHostKeyPrompt {
         host: String,
         detail: String,
+    },
+    CreateBranchAt {
+        name: String,
+        target: CommitOid,
+    },
+    CreateTagAt {
+        name: String,
+        message: String,
+        target: CommitOid,
+        active_field: u8,
+    },
+    ConfirmHardReset {
+        target: CommitOid,
+        subject: String,
+    },
+    BranchDropAction {
+        source_branch: String,
+        target_label: String,
+        target_ref: String,
+    },
+    SshKeys {
+        new_key_name: String,
+        comment: String,
+        passphrase: Zeroizing<String>,
+        test_host: String,
+        active_field: u8,
+    },
+    GitHubWorkspace {
+        filter: String,
+    },
+    CreatePullRequest {
+        title: String,
+        body: String,
+        base_branch: String,
+        draft: bool,
+        active_field: u8,
     },
 }
 
@@ -675,6 +711,985 @@ pub fn render_active_modal(
                                     this.trust_ssh_host(&trust_host, cx);
                                 }))
                                 .child("Trust Host & Add to known_hosts"),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::CreateBranchAt { name, target } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Create & Checkout Branch at {}", target.short())),
+            )
+            .child(render_input_box(
+                "branch-at-name-input",
+                "NEW BRANCH NAME",
+                name.clone(),
+                "feature/from-commit",
+                name.is_empty(),
+                true,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("branch-at-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_create_branch_at_modal(cx);
+                            }))
+                            .child("Create & Checkout"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::CreateTagAt {
+            name,
+            message,
+            target,
+            active_field,
+        } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Create Tag at {}", target.short())),
+            )
+            .child(render_input_box(
+                "tag-name-input",
+                "TAG NAME",
+                name.clone(),
+                "v0.2.0",
+                name.is_empty(),
+                *active_field == 0,
+                0,
+                theme,
+                cx,
+            ))
+            .child(render_input_box(
+                "tag-msg-input",
+                "ANNOTATION MESSAGE (optional — leave empty for lightweight tag)",
+                message.clone(),
+                "Release notes summary",
+                message.is_empty(),
+                *active_field == 1,
+                1,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("tag-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_create_tag_at_modal(cx);
+                            }))
+                            .child("Create Tag"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::ConfirmHardReset { target, subject } => {
+            let reset_oid = target.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.git_deleted)
+                        .child(format!("Confirm Hard Reset to {}", target.short())),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.git_deleted)
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .child(subject.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child("Warning: `git reset --hard` discards all uncommitted staged and unstaged changes in tracked files. (Commit movement is recorded in reflog/UndoLedger)."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("confirm-hard-reset-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.git_deleted)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_reset_head(reset_oid.clone(), ResetMode::Hard, cx);
+                                }))
+                                .child("Reset --hard"),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::BranchDropAction {
+            source_branch,
+            target_label,
+            target_ref,
+        } => {
+            let active_branch = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            let src_for_merge = source_branch.clone();
+            let tgt_for_rebase = target_ref.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child(format!(
+                            "Dropped '{}' onto '{}'",
+                            source_branch, target_label
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(format!(
+                            "Active checked-out branch is '{active_branch}'. Choose how to integrate:"
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("drop-rebase-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_rebase_onto(&tgt_for_rebase, cx);
+                                }))
+                                .child(format!("Rebase '{active_branch}' onto '{target_label}'")),
+                        )
+                        .child(
+                            div()
+                                .id("drop-merge-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.close_modal(cx);
+                                    this.trigger_merge_into_head(&src_for_merge, cx);
+                                }))
+                                .child(format!("Merge '{source_branch}' into '{active_branch}'")),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::SshKeys {
+            new_key_name,
+            comment,
+            passphrase,
+            test_host,
+            active_field,
+        } => {
+            let keys = shell.workspace().list_ssh_keys();
+            let repo_bound = shell.workspace().active_repo_ssh_binding().cloned();
+            let global_bound = shell.workspace().default_ssh_key().cloned();
+            let has_active_repo = shell.workspace().active_tab().is_some();
+            let masked_pass = "•".repeat(passphrase.chars().count());
+
+            let mut key_rows = div()
+                .id("ssh-keys-modal-scroll")
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .max_h(px(190.0))
+                .overflow_y_scroll();
+
+            if keys.is_empty() {
+                key_rows = key_rows.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("No SSH keypairs found in ~/.config/nigito/ssh/ or ~/.ssh/."),
+                );
+            } else {
+                for (idx, k) in keys.into_iter().enumerate() {
+                    let is_repo_active = repo_bound.as_ref() == Some(&k.private_key_path);
+                    let is_global_active = global_bound.as_ref() == Some(&k.private_key_path);
+                    let pub_for_copy = k.public_key_openssh.clone();
+                    let priv_for_repo = k.private_key_path.clone();
+                    let priv_for_global = k.private_key_path.clone();
+                    let del_name = k.name.clone();
+                    let is_managed = k.is_managed;
+
+                    key_rows = key_rows.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.bg_canvas)
+                            .border_1()
+                            .border_color(if is_repo_active || is_global_active {
+                                theme.accent_primary
+                            } else {
+                                theme.border_subtle
+                            })
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(theme.accent_soft)
+                                                    .text_color(theme.text_primary)
+                                                    .child(if is_managed {
+                                                        "NiGiTo"
+                                                    } else {
+                                                        "~/.ssh"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_primary)
+                                                    .child(k.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_muted)
+                                                    .child(k.algorithm),
+                                            )
+                                            .when(k.has_stored_passphrase, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(theme.git_added)
+                                                        .child("[Keyring]"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(k.fingerprint),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("ssh-copy-pub", idx))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.bg_elevated)
+                                            .hover(move |s| s.bg(theme.bg_hover))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.copy_text_to_clipboard(
+                                                    pub_for_copy.clone(),
+                                                    "Copied OpenSSH public key (.pub) to clipboard",
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Copy .pub"),
+                                    )
+                                    .when(has_active_repo, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("ssh-bind-repo", idx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(if is_repo_active {
+                                                    theme.accent_primary
+                                                } else {
+                                                    theme.bg_elevated
+                                                })
+                                                .text_color(if is_repo_active {
+                                                    theme.accent_text_on_solid
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                    let next = (!is_repo_active)
+                                                        .then(|| priv_for_repo.clone());
+                                                    this.bind_ssh_key_to_active_repo(next, cx);
+                                                }))
+                                                .child(if is_repo_active {
+                                                    "✓ Repo"
+                                                } else {
+                                                    "Bind Repo"
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("ssh-bind-global", idx))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(if is_global_active {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.bg_elevated
+                                            })
+                                            .text_color(if is_global_active {
+                                                theme.accent_text_on_solid
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                let next = (!is_global_active)
+                                                    .then(|| priv_for_global.clone());
+                                                this.bind_global_ssh_key(next, cx);
+                                            }))
+                                            .child(if is_global_active {
+                                                "✓ Global"
+                                            } else {
+                                                "Global"
+                                            }),
+                                    )
+                                    .when(is_managed, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("ssh-del-key", idx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .text_color(theme.git_deleted)
+                                                .hover(move |s| s.bg(theme.bg_hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                    this.delete_managed_ssh_key(&del_name, cx);
+                                                }))
+                                                .child("×"),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child("Integrated SSH Key Manager (ed25519 + OS Keyring)"),
+                        )
+                        .child(
+                            div()
+                                .id("ssh-use-agent-btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.bg_elevated)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.reset_ssh_to_system_agent(cx);
+                                }))
+                                .child("Use System ssh-agent"),
+                        ),
+                )
+                .child(key_rows)
+                .child(
+                    // Test SSH Connection Row
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(div().flex_1().child(render_input_box(
+                            "ssh-test-host-input",
+                            "TEST SSH HOST (uses bound key or ssh-agent)",
+                            test_host.clone(),
+                            "github.com",
+                            test_host.is_empty(),
+                            *active_field == 3,
+                            3,
+                            theme,
+                            cx,
+                        )))
+                        .child(
+                            div()
+                                .id("ssh-test-conn-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.trigger_test_ssh_connection(cx);
+                                }))
+                                .child("Test SSH"),
+                        ),
+                )
+                .child(
+                    // Generate New ed25519 Keypair Form
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(div().flex_1().child(render_input_box(
+                                    "ssh-new-name-input",
+                                    "NEW KEY FILENAME",
+                                    new_key_name.clone(),
+                                    "nigito_ed25519",
+                                    new_key_name.is_empty(),
+                                    *active_field == 0,
+                                    0,
+                                    theme,
+                                    cx,
+                                )))
+                                .child(div().flex_1().child(render_input_box(
+                                    "ssh-comment-input",
+                                    "COMMENT / EMAIL",
+                                    comment.clone(),
+                                    "dev@nigito",
+                                    comment.is_empty(),
+                                    *active_field == 1,
+                                    1,
+                                    theme,
+                                    cx,
+                                ))),
+                        )
+                        .child(render_input_box(
+                            "ssh-passphrase-input",
+                            "OPTIONAL PASSPHRASE (MASKED — encrypted via 0700 socket & stored in Keyring)",
+                            masked_pass,
+                            "Leave empty for passwordless key, or enter passphrase",
+                            passphrase.is_empty(),
+                            *active_field == 2,
+                            2,
+                            theme,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .pt_1()
+                                .child(cancel_button(theme, cx))
+                                .child(
+                                    div()
+                                        .id("ssh-generate-btn")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.accent_primary)
+                                        .text_xs()
+                                        .text_color(theme.accent_text_on_solid)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.submit_generate_ssh_key(cx);
+                                        }))
+                                        .child("+ Generate ed25519 Key"),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::GitHubWorkspace { filter } => {
+            let repos_root = shell.default_repos_root();
+            let query = filter.trim().to_ascii_lowercase();
+            let all_repos = shell.workspace().github_workspace_repos();
+            let filtered: Vec<_> = all_repos
+                .iter()
+                .filter(|r| {
+                    query.is_empty()
+                        || r.full_name.to_ascii_lowercase().contains(&query)
+                        || r.description
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                })
+                .collect();
+
+            let mut repo_rows = div()
+                .id("github-workspace-list-scroll")
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .max_h(px(320.0))
+                .overflow_y_scroll();
+
+            if all_repos.is_empty() {
+                repo_rows = repo_rows.child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("Click '↻ Sync GitHub Repos' to list your public & private GitHub repositories using your OS Keyring PAT."),
+                );
+            } else if filtered.is_empty() {
+                repo_rows = repo_rows.child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("No repositories match your filter."),
+                );
+            } else {
+                for (idx, repo) in filtered.into_iter().enumerate() {
+                    let local_path = repos_root.join(&repo.name);
+                    let exists_locally = local_path.join(".git").exists();
+                    let open_path = local_path.clone();
+                    let ssh_url = repo.ssh_url.clone();
+                    let https_url = repo.https_url.clone();
+                    let clone_dest_ssh = local_path.clone();
+                    let clone_dest_https = local_path;
+                    let visibility_label = if repo.is_private { "Private" } else { "Public" };
+                    let visibility_color = if repo.is_private {
+                        theme.git_warning
+                    } else {
+                        theme.git_added
+                    };
+
+                    repo_rows = repo_rows.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.bg_canvas)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_primary)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(repo.full_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(theme.bg_elevated)
+                                                    .text_xs()
+                                                    .text_color(visibility_color)
+                                                    .child(visibility_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(repo.default_branch.clone()),
+                                            ),
+                                    )
+                                    .when_some(repo.description.clone(), |el, desc| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(desc),
+                                        )
+                                    }),
+                            )
+                            .child(if exists_locally {
+                                div()
+                                    .id(("gh-open-repo-btn", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.accent_primary)
+                                    .text_xs()
+                                    .text_color(theme.accent_text_on_solid)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.close_modal(cx);
+                                        this.open_repository_path(open_path.clone(), cx);
+                                    }))
+                                    .child("Open Tab")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("gh-clone-ssh-btn", idx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(theme.bg_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(move |s| s.bg(theme.bg_hover))
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.clone_github_repo_into_workspace(
+                                                    ssh_url.clone(),
+                                                    clone_dest_ssh.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Clone SSH"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("gh-clone-https-btn", idx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(theme.bg_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(move |s| s.bg(theme.bg_hover))
+                                            .text_xs()
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.clone_github_repo_into_workspace(
+                                                    https_url.clone(),
+                                                    clone_dest_https.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Clone HTTPS"),
+                                    )
+                                    .into_any_element()
+                            }),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child("GitHub Workspace Synchronization"),
+                        )
+                        .child(
+                            div()
+                                .id("gh-sync-repos-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.trigger_sync_github_workspace(cx);
+                                }))
+                                .child("↻ Sync GitHub Repos"),
+                        ),
+                )
+                .child(render_input_box(
+                    "gh-workspace-filter-input",
+                    "FILTER REPOSITORIES (clone target: ~/Sources/repos/<name>)",
+                    filter.clone(),
+                    "Type to filter by name or description...",
+                    filter.is_empty(),
+                    true,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(repo_rows)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .pt_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child(format!("{} repositories cached", all_repos.len())),
+                        )
+                        .child(cancel_button(theme, cx)),
+                )
+                .into_any_element()
+        }
+
+        ActiveModal::CreatePullRequest {
+            title,
+            body,
+            base_branch,
+            draft,
+            active_field,
+        } => {
+            let head_branch = shell
+                .workspace()
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            let is_draft = *draft;
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child(format!("Create Pull Request from '{head_branch}'")),
+                )
+                .child(render_input_box(
+                    "pr-base-branch-input",
+                    "BASE BRANCH",
+                    base_branch.clone(),
+                    "develop",
+                    base_branch.is_empty(),
+                    *active_field == 0,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(render_input_box(
+                    "pr-title-input",
+                    "PULL REQUEST TITLE",
+                    title.clone(),
+                    "feat: describe your changes",
+                    title.is_empty(),
+                    *active_field == 1,
+                    1,
+                    theme,
+                    cx,
+                ))
+                .child(render_input_box(
+                    "pr-body-input",
+                    "DESCRIPTION (optional)",
+                    body.clone(),
+                    "Summary of changes and testing notes...",
+                    body.is_empty(),
+                    *active_field == 2,
+                    2,
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pt_2()
+                        .child(
+                            div()
+                                .id("pr-draft-toggle-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(if is_draft {
+                                    theme.accent_soft
+                                } else {
+                                    theme.bg_elevated
+                                })
+                                .border_1()
+                                .border_color(if is_draft {
+                                    theme.accent_primary
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.toggle_create_pr_draft(cx);
+                                }))
+                                .child(if is_draft {
+                                    "[x] Draft Pull Request"
+                                } else {
+                                    "[ ] Draft Pull Request"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(cancel_button(theme, cx))
+                                .child(
+                                    div()
+                                        .id("pr-create-submit-btn")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.accent_primary)
+                                        .text_xs()
+                                        .text_color(theme.accent_text_on_solid)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.submit_create_pr_modal(cx);
+                                        }))
+                                        .child("Create Pull Request"),
+                                ),
                         ),
                 )
                 .into_any_element()

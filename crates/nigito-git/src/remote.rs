@@ -11,8 +11,8 @@ use nigito_core::{
     PushMode, RemoteProgress, RepositoryTab,
 };
 use nigito_security::{
-    EphemeralAskpassSession, OsSecretStore, RemoteFailureKind, classify_remote_stderr,
-    extract_https_host, redact_url_credentials,
+    EphemeralAskpassSession, OsSecretStore, RemoteFailureKind, SshKeyManager,
+    build_git_ssh_command, classify_remote_stderr, extract_https_host, redact_url_credentials,
 };
 
 use crate::command::{extract_stderr, run_git};
@@ -67,6 +67,7 @@ fn lookup_remote_url(repo_path: &Path, remote_name: &str) -> Option<String> {
 pub struct SanitizedGitRemote {
     secret_store: Arc<OsSecretStore>,
     askpass_exe: PathBuf,
+    ssh_identity_file: Option<PathBuf>,
 }
 
 impl Default for SanitizedGitRemote {
@@ -82,6 +83,7 @@ impl SanitizedGitRemote {
         Self {
             secret_store,
             askpass_exe,
+            ssh_identity_file: None,
         }
     }
 
@@ -92,25 +94,49 @@ impl SanitizedGitRemote {
     }
 
     #[must_use]
+    pub fn with_ssh_identity_file(mut self, identity_file: Option<PathBuf>) -> Self {
+        self.ssh_identity_file = identity_file.filter(|p| p.is_file());
+        self
+    }
+
+    #[must_use]
     pub fn secret_store(&self) -> &Arc<OsSecretStore> {
         &self.secret_store
     }
 
-    fn prepare_askpass_for_url(
+    fn prepare_auth_and_ssh(
         &self,
         remote_url: Option<&str>,
-    ) -> CoreResult<Option<EphemeralAskpassSession>> {
-        let Some(url) = remote_url else {
-            return Ok(None);
-        };
-        let Some(host) = extract_https_host(url) else {
-            return Ok(None);
-        };
-        let Some((username, pat)) = self.secret_store.retrieve_host_credentials(&host)? else {
-            return Ok(None);
-        };
-        let session = EphemeralAskpassSession::start(self.askpass_exe.clone(), username, pat)?;
-        Ok(Some(session))
+    ) -> CoreResult<(Option<EphemeralAskpassSession>, Option<String>)> {
+        if let Some(url) = remote_url
+            && let Some(host) = extract_https_host(url)
+        {
+            if let Some((username, pat)) = self.secret_store.retrieve_host_credentials(&host)? {
+                let session =
+                    EphemeralAskpassSession::start(self.askpass_exe.clone(), username, pat)?;
+                return Ok((Some(session), None));
+            }
+            return Ok((None, None));
+        }
+
+        // SSH or local remote: check if an explicit SSH identity key is bound.
+        if let Some(ref key_path) = self.ssh_identity_file {
+            if let Some(passphrase) =
+                SshKeyManager::retrieve_key_passphrase(&self.secret_store, key_path)?
+            {
+                let session = EphemeralAskpassSession::start(
+                    self.askpass_exe.clone(),
+                    String::new(),
+                    passphrase,
+                )?;
+                let ssh_cmd = build_git_ssh_command(key_path, true)?;
+                return Ok((Some(session), Some(ssh_cmd)));
+            }
+            let ssh_cmd = build_git_ssh_command(key_path, false)?;
+            return Ok((None, Some(ssh_cmd)));
+        }
+
+        Ok((None, None))
     }
 
     fn run_cancellable_remote(
@@ -127,7 +153,7 @@ impl SanitizedGitRemote {
         }
 
         // Hold ephemeral askpass session alive strictly for the duration of this child process.
-        let askpass_guard = self.prepare_askpass_for_url(remote_url)?;
+        let (askpass_guard, custom_ssh_cmd) = self.prepare_auth_and_ssh(remote_url)?;
 
         let mut cmd = Command::new("git");
         if let Some(dir) = working_dir {
@@ -137,8 +163,9 @@ impl SanitizedGitRemote {
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never");
 
-        // Enforce non-interactive SSH with strict known_hosts checking unless user already configured GIT_SSH_COMMAND.
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        if let Some(ssh_cmd) = custom_ssh_cmd {
+            cmd.env("GIT_SSH_COMMAND", ssh_cmd);
+        } else if std::env::var_os("GIT_SSH_COMMAND").is_none() {
             cmd.env(
                 "GIT_SSH_COMMAND",
                 "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",

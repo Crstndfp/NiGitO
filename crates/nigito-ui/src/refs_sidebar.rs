@@ -1,11 +1,12 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
 use nigito_session::TabSession;
 
+use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
@@ -21,6 +22,8 @@ pub fn render_refs_sidebar(
     let remote_total = session.count_refs(RefScope::Remote);
     let tags_total = session.count_refs(RefScope::Tag);
     let stashes_total = session.stashes.len();
+    let prs_total = session.pull_requests.len();
+    let is_github_repo = session.github_owner_repo().is_some();
 
     let local_refs = session.filtered_refs(RefScope::Local);
     let remote_refs = session.filtered_refs(RefScope::Remote);
@@ -92,6 +95,13 @@ pub fn render_refs_sidebar(
                     format!("  {}", branch.name)
                 };
 
+                let drag_payload = DraggedBranch {
+                    branch_name: branch.name.clone(),
+                    accent: theme.accent_primary,
+                    bg: theme.bg_sidebar,
+                    text: theme.text_primary,
+                };
+
                 local_block = local_block.child(
                     div()
                         .id(("local-ref", idx))
@@ -110,6 +120,9 @@ pub fn render_refs_sidebar(
                         .hover(move |s| s.bg(theme.bg_hover))
                         .text_xs()
                         .cursor_pointer()
+                        .on_drag(drag_payload, |info, _pos, _win, cx| {
+                            cx.new(|_| info.clone())
+                        })
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
@@ -199,6 +212,12 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in remote_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let drag_payload = DraggedBranch {
+                    branch_name: branch.name.clone(),
+                    accent: theme.border_strong,
+                    bg: theme.bg_sidebar,
+                    text: theme.text_primary,
+                };
                 remote_block = remote_block.child(
                     div()
                         .id(("remote-ref", idx))
@@ -211,6 +230,9 @@ pub fn render_refs_sidebar(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .cursor_pointer()
+                        .on_drag(drag_payload, |info, _pos, _win, cx| {
+                            cx.new(|_| info.clone())
+                        })
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
@@ -383,6 +405,174 @@ pub fn render_refs_sidebar(
         }
     }
     sections = sections.child(stash_block);
+
+    // PULL REQUESTS section (GitHub HostingProviderPort)
+    let mut pr_block = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("toggle-prs-section")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .hover(move |s| s.bg(theme.bg_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.toggle_prs_section(cx);
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "{} PULL REQUESTS ({prs_total})",
+                        if session.prs_expanded { "▾" } else { "▸" }
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("refresh-prs-btn")
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.bg_elevated).text_color(theme.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_refresh_pull_requests(cx);
+                            }))
+                            .child("↻"),
+                    )
+                    .child(
+                        div()
+                            .id("create-pr-btn")
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.bg(theme.bg_elevated).text_color(theme.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                cx.stop_propagation();
+                                this.open_create_pr_modal(window, cx);
+                            }))
+                            .child("+"),
+                    ),
+            ),
+    );
+
+    if session.prs_expanded {
+        if !is_github_repo {
+            pr_block = pr_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("No GitHub remote detected"),
+            );
+        } else if session.pull_requests.is_empty() {
+            pr_block = pr_block.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child("Click ↻ to load open PRs"),
+            );
+        } else {
+            let query = session.refs_filter.trim().to_ascii_lowercase();
+            for (ui_idx, pr) in session
+                .pull_requests
+                .iter()
+                .filter(|pr| {
+                    query.is_empty()
+                        || pr.title.to_ascii_lowercase().contains(&query)
+                        || pr.head_branch.to_ascii_lowercase().contains(&query)
+                        || pr.number.to_string().contains(&query)
+                })
+                .enumerate()
+            {
+                let pr_number = pr.number;
+                let is_selected = session.selected_pr_number == Some(pr_number);
+                let badge = if pr.is_draft { "DRAFT" } else { "OPEN" };
+                let badge_color = if pr.is_draft {
+                    theme.text_muted
+                } else {
+                    theme.git_added
+                };
+                pr_block = pr_block.child(
+                    div()
+                        .id(("pr-sidebar-row", ui_idx))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if is_selected {
+                            theme.accent_soft
+                        } else {
+                            theme.bg_sidebar
+                        })
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.select_pull_request(pr_number, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .text_color(badge_color)
+                                        .child(format!("#{pr_number}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_primary)
+                                        .child(pr.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_color(theme.text_muted)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(format!("{} → {}", pr.head_branch, pr.base_branch)),
+                                )
+                                .child(div().text_color(badge_color).child(badge)),
+                        ),
+                );
+            }
+        }
+    }
+    sections = sections.child(pr_block);
 
     div()
         .flex()
