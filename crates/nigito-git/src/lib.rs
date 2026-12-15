@@ -5,6 +5,7 @@
 //! - Sanitized system `git` CLI subprocesses (never via shell) for remote/write ops (Hito 3–4).
 
 pub mod command;
+pub mod conflict;
 pub mod diff;
 pub mod github;
 pub mod history;
@@ -17,6 +18,7 @@ use std::path::Path;
 
 use nigito_core::{CoreError, CoreResult, RepoId, RepositoryTab};
 
+pub use conflict::{SanitizedGitConflict, parse_conflict_text};
 pub use github::{GitHubProvider, checkout_github_pr, parse_github_owner_repo};
 
 pub use history::{

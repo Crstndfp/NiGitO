@@ -163,6 +163,22 @@ impl WorktreeStatus {
     pub fn is_clean(&self) -> bool {
         self.unstaged.is_empty() && self.staged.is_empty()
     }
+
+    #[must_use]
+    pub fn conflicted_count(&self) -> usize {
+        self.unstaged
+            .iter()
+            .filter(|f| f.status == FileChangeStatus::Conflicted)
+            .count()
+    }
+
+    #[must_use]
+    pub fn first_conflicted_path(&self) -> Option<&PathBuf> {
+        self.unstaged
+            .iter()
+            .find(|f| f.status == FileChangeStatus::Conflicted)
+            .map(|f| &f.path)
+    }
 }
 
 /// Line classification for Phase 1 inline diff rendering.
@@ -381,6 +397,99 @@ pub enum PullRequestMergeMethod {
     Rebase,
 }
 
+/// Resolution choice applied to a single conflict block or all blocks in an unmerged file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictResolutionChoice {
+    /// Keep current / HEAD / stage-2 changes (`<<<<<<<` side).
+    Ours,
+    /// Keep incoming / stage-3 changes (`>>>>>>>` side).
+    Theirs,
+    /// Keep current followed by incoming (`Ours` then `Theirs`).
+    BothOursFirst,
+    /// Keep incoming followed by current (`Theirs` then `Ours`).
+    BothTheirsFirst,
+}
+
+/// Parsed 2-way or `diff3` (`|||||||`) conflict block inside a working-tree file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictBlock {
+    /// Zero-based index among conflict blocks in the file.
+    pub index: usize,
+    /// 1-based starting line number of `<<<<<<<` in the working-tree file.
+    pub start_line: u32,
+    /// Label following `<<<<<<<` (e.g. `HEAD`).
+    pub ours_label: String,
+    /// Optional label following `|||||||` when `merge.conflictStyle = diff3` / `zdiff3`.
+    pub base_label: Option<String>,
+    /// Label following `>>>>>>>` (e.g. `feature/branch`).
+    pub theirs_label: String,
+    /// Lines on the `ours` side (stripped of line endings).
+    pub ours_lines: Vec<String>,
+    /// Optional common-ancestor lines when `diff3` markers are present.
+    pub base_lines: Option<Vec<String>>,
+    /// Lines on the `theirs` side (stripped of line endings).
+    pub theirs_lines: Vec<String>,
+}
+
+impl ConflictBlock {
+    /// Produces the replacement lines for this block according to `choice`.
+    #[must_use]
+    pub fn resolve_lines(&self, choice: ConflictResolutionChoice) -> Vec<String> {
+        match choice {
+            ConflictResolutionChoice::Ours => self.ours_lines.clone(),
+            ConflictResolutionChoice::Theirs => self.theirs_lines.clone(),
+            ConflictResolutionChoice::BothOursFirst => {
+                let mut out = Vec::with_capacity(self.ours_lines.len() + self.theirs_lines.len());
+                out.extend_from_slice(&self.ours_lines);
+                out.extend_from_slice(&self.theirs_lines);
+                out
+            }
+            ConflictResolutionChoice::BothTheirsFirst => {
+                let mut out = Vec::with_capacity(self.theirs_lines.len() + self.ours_lines.len());
+                out.extend_from_slice(&self.theirs_lines);
+                out.extend_from_slice(&self.ours_lines);
+                out
+            }
+        }
+    }
+}
+
+/// Contiguous clean or conflicted segment of an unmerged text file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictSegment {
+    Clean {
+        start_line: u32,
+        lines: Vec<String>,
+    },
+    Conflict(ConflictBlock),
+}
+
+/// Structured representation of an unmerged file opened in the Visual Conflict Resolver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: PathBuf,
+    pub is_binary: bool,
+    pub exists_on_disk: bool,
+    pub line_ending: String,
+    pub has_trailing_newline: bool,
+    pub segments: Vec<ConflictSegment>,
+}
+
+impl ConflictFile {
+    #[must_use]
+    pub fn conflict_count(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|seg| matches!(seg, ConflictSegment::Conflict(_)))
+            .count()
+    }
+
+    #[must_use]
+    pub fn can_mark_resolved(&self) -> bool {
+        !self.is_binary && self.exists_on_disk && self.conflict_count() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +540,48 @@ mod tests {
         });
         assert!(!status.is_clean());
         assert_eq!(status.total_changes(), 1);
+        assert_eq!(status.conflicted_count(), 0);
+
+        status.unstaged.push(ChangedFile {
+            path: PathBuf::from("src/conflict.rs"),
+            old_path: None,
+            status: FileChangeStatus::Conflicted,
+            is_binary: false,
+        });
+        assert_eq!(status.conflicted_count(), 1);
+        assert_eq!(
+            status.first_conflicted_path(),
+            Some(&PathBuf::from("src/conflict.rs"))
+        );
+    }
+
+    #[test]
+    fn conflict_block_resolves_ours_theirs_and_both_orders() {
+        let block = ConflictBlock {
+            index: 0,
+            start_line: 3,
+            ours_label: "HEAD".to_string(),
+            base_label: None,
+            theirs_label: "feature/x".to_string(),
+            ours_lines: vec!["let a = 1;".to_string()],
+            base_lines: None,
+            theirs_lines: vec!["let a = 2;".to_string()],
+        };
+        assert_eq!(
+            block.resolve_lines(ConflictResolutionChoice::Ours),
+            vec!["let a = 1;"]
+        );
+        assert_eq!(
+            block.resolve_lines(ConflictResolutionChoice::Theirs),
+            vec!["let a = 2;"]
+        );
+        assert_eq!(
+            block.resolve_lines(ConflictResolutionChoice::BothOursFirst),
+            vec!["let a = 1;", "let a = 2;"]
+        );
+        assert_eq!(
+            block.resolve_lines(ConflictResolutionChoice::BothTheirsFirst),
+            vec!["let a = 2;", "let a = 1;"]
+        );
     }
 }

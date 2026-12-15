@@ -13,17 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nigito_core::{
-    BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary, CoreResult,
-    DiffSource, DiffViewMode, FileDiff, FileListViewMode, GitHistoryPort, GitReadPort,
-    GitRemotePort, GitStagingPort, GitStashPort, HostedRepo, InProgressOperation,
-    PullRequestSummary, PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId,
-    RepoSecurityAuditor, RepositoryTab, ResetMode, SecretStore, SecurityFinding, SshKeyInfo,
-    StashEntry, ThemeMode, UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPageRequest, CommitRequest, CommitSummary,
+    ConflictFile, ConflictResolutionChoice, CoreResult, DiffSource, DiffViewMode, FileChangeStatus,
+    FileDiff, FileListViewMode, GitConflictPort, GitHistoryPort, GitReadPort, GitRemotePort,
+    GitStagingPort, GitStashPort, HostedRepo, InProgressOperation, PullRequestSummary,
+    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteInfo, RepoId, RepoSecurityAuditor,
+    RepositoryTab, ResetMode, SecretStore, SecurityFinding, SshKeyInfo, StashEntry, ThemeMode,
+    UndoActionKind, UndoEntry, UndoLedger, WorktreeStatus,
 };
 use nigito_git::{
-    GixGitReader, SanitizedGitHistory, SanitizedGitRemote, SanitizedGitStaging, SanitizedGitStash,
-    checkout_branch, create_and_checkout_branch, execute_redo_on_repo, execute_undo_on_repo,
-    parse_github_owner_repo, validate_local_git_repository,
+    GixGitReader, SanitizedGitConflict, SanitizedGitHistory, SanitizedGitRemote,
+    SanitizedGitStaging, SanitizedGitStash, checkout_branch, create_and_checkout_branch,
+    execute_redo_on_repo, execute_undo_on_repo, parse_github_owner_repo,
+    validate_local_git_repository,
 };
 use nigito_graph::{GraphRow, IncrementalGraphLayout};
 use nigito_security::{LocalConfigSecurityAuditor, OsSecretStore, SshKeyManager};
@@ -66,6 +68,8 @@ pub struct TabSession {
     /// `(file_path, source)` currently open in the center Diff viewer (worktree or historical commit).
     pub selected_diff_target: Option<(PathBuf, DiffSource)>,
     pub selected_diff: Option<FileDiff>,
+    /// Unmerged file currently open in the center Visual Conflict Resolver (`<<<<<<<` / `=======` / `>>>>>>>`).
+    pub selected_conflict: Option<ConflictFile>,
     /// Files changed by the currently selected historical commit (`selected_commit_index = Some(_)`).
     pub selected_commit_files: Vec<ChangedFile>,
     pub commit_summary: String,
@@ -110,6 +114,7 @@ impl TabSession {
             diff_view_mode: DiffViewMode::Inline,
             selected_diff_target: None,
             selected_diff: None,
+            selected_conflict: None,
             selected_commit_files: Vec::new(),
             commit_summary: String::new(),
             commit_description: String::new(),
@@ -183,6 +188,23 @@ impl TabSession {
         self.tab.wip_count = new_status.total_changes();
         self.worktree_status = new_status;
 
+        if let Some(conflict_path) = self.selected_conflict.as_ref().map(|c| c.path.clone()) {
+            let still_conflicted = self
+                .worktree_status
+                .unstaged
+                .iter()
+                .any(|f| f.path == conflict_path && f.status == FileChangeStatus::Conflicted);
+            if still_conflicted {
+                if changed {
+                    self.selected_conflict = SanitizedGitConflict::new()
+                        .read_conflict_file(&self.tab.root_path, &conflict_path)
+                        .ok();
+                }
+            } else {
+                self.selected_conflict = None;
+            }
+        }
+
         if let Some((path, source)) = self.selected_diff_target.clone() {
             match source {
                 DiffSource::WorktreeStaged | DiffSource::WorktreeUnstaged => {
@@ -223,10 +245,32 @@ impl TabSession {
         } else {
             DiffSource::WorktreeUnstaged
         };
+        self.selected_conflict = None;
         self.selected_diff_target = Some((file_path, source));
         self.selected_diff = Some(diff);
         self.selected_commit_index = None;
         Ok(())
+    }
+
+    pub fn open_conflict_file(
+        &mut self,
+        conflict_port: &dyn GitConflictPort,
+        file_path: PathBuf,
+    ) -> CoreResult<()> {
+        let cf = conflict_port.read_conflict_file(&self.tab.root_path, &file_path)?;
+        self.selected_diff_target = None;
+        self.selected_diff = None;
+        self.selected_commit_index = None;
+        self.selected_pr_number = None;
+        self.selected_conflict = Some(cf);
+        Ok(())
+    }
+
+    /// Automatically opens the first conflicted file in the Visual Conflict Resolver if any exist.
+    pub fn auto_open_first_conflict_if_any(&mut self, conflict_port: &dyn GitConflictPort) {
+        if let Some(first_path) = self.worktree_status.first_conflicted_path().cloned() {
+            let _ = self.open_conflict_file(conflict_port, first_path);
+        }
     }
 
     pub fn open_commit_file_diff(
@@ -236,6 +280,7 @@ impl TabSession {
         file_path: PathBuf,
     ) -> CoreResult<()> {
         let diff = reader.read_commit_file_diff(&self.tab.root_path, &oid, &file_path)?;
+        self.selected_conflict = None;
         self.selected_diff_target = Some((file_path, DiffSource::Commit(oid)));
         self.selected_diff = Some(diff);
         Ok(())
@@ -254,6 +299,7 @@ impl TabSession {
     pub fn clear_inline_diff(&mut self) {
         self.selected_diff_target = None;
         self.selected_diff = None;
+        self.selected_conflict = None;
     }
 
     /// Streams the next page of commits and extends `graph_layout` deterministically without jumps.
@@ -723,7 +769,16 @@ impl WorkspaceManager {
         let Some(session) = self.active_tab_mut() else {
             return Ok(());
         };
-        SanitizedGitStaging::new().stage_file(&session.tab.root_path, file_path)?;
+        let is_conflicted = session
+            .worktree_status
+            .unstaged
+            .iter()
+            .any(|f| f.path == file_path && f.status == FileChangeStatus::Conflicted);
+        if is_conflicted {
+            SanitizedGitConflict::new().mark_conflict_resolved(&session.tab.root_path, file_path)?;
+        } else {
+            SanitizedGitStaging::new().stage_file(&session.tab.root_path, file_path)?;
+        }
         session.refresh_worktree(&GixGitReader::new());
         Ok(())
     }
@@ -839,14 +894,18 @@ impl WorkspaceManager {
             .map(|s| s.message.clone())
             .unwrap_or_else(|| "popped stash".to_string());
         let head = session.current_head_oid();
-        SanitizedGitStash::new().stash_pop(&session.tab.root_path, index)?;
+        let pop_res = SanitizedGitStash::new().stash_pop(&session.tab.root_path, index);
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        if let Err(err) = pop_res {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+            return Err(err);
+        }
         session.undo_ledger.record(UndoEntry {
             description: format!("Pop stash@{{{index}}}"),
             kind: UndoActionKind::StashPop { stash_message: msg },
             before_head: head.clone(),
             after_head: head,
         });
-        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
         Ok(())
     }
 
@@ -963,7 +1022,105 @@ impl WorkspaceManager {
         let Some(session) = self.active_tab_mut() else {
             return Ok(());
         };
+        if !staged
+            && session
+                .worktree_status
+                .unstaged
+                .iter()
+                .any(|f| f.path == path && f.status == FileChangeStatus::Conflicted)
+        {
+            return session.open_conflict_file(&SanitizedGitConflict::new(), path);
+        }
         session.open_inline_diff(&GixGitReader::new(), path, staged)
+    }
+
+    pub fn open_next_conflict_active(&mut self) -> CoreResult<Option<PathBuf>> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(None);
+        };
+        let Some(next_path) = session.worktree_status.first_conflicted_path().cloned() else {
+            return Ok(None);
+        };
+        session.open_conflict_file(&SanitizedGitConflict::new(), next_path.clone())?;
+        Ok(Some(next_path))
+    }
+
+    pub fn resolve_conflict_block_active(
+        &mut self,
+        conflict_index: usize,
+        choice: ConflictResolutionChoice,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(path) = session.selected_conflict.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let updated = SanitizedGitConflict::new().resolve_conflict_block(
+            &session.tab.root_path,
+            &path,
+            conflict_index,
+            choice,
+        )?;
+        session.selected_conflict = Some(updated);
+        Ok(())
+    }
+
+    pub fn resolve_all_conflict_blocks_active(
+        &mut self,
+        choice: ConflictResolutionChoice,
+    ) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        let Some(path) = session.selected_conflict.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let updated = SanitizedGitConflict::new().resolve_all_blocks(
+            &session.tab.root_path,
+            &path,
+            choice,
+        )?;
+        session.selected_conflict = Some(updated);
+        Ok(())
+    }
+
+    pub fn checkout_conflict_side_active(&mut self, ours: bool) -> CoreResult<Option<PathBuf>> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(None);
+        };
+        let Some(path) = session.selected_conflict.as_ref().map(|c| c.path.clone()) else {
+            return Ok(None);
+        };
+        let conflict_adapter = SanitizedGitConflict::new();
+        conflict_adapter.checkout_conflict_side(&session.tab.root_path, &path, ours)?;
+        session.refresh_worktree(&GixGitReader::new());
+        if let Some(next_path) = session.worktree_status.first_conflicted_path().cloned() {
+            session.open_conflict_file(&conflict_adapter, next_path.clone())?;
+            Ok(Some(next_path))
+        } else {
+            session.selected_conflict = None;
+            Ok(None)
+        }
+    }
+
+    pub fn mark_conflict_resolved_active(&mut self) -> CoreResult<Option<PathBuf>> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(None);
+        };
+        let Some(path) = session.selected_conflict.as_ref().map(|c| c.path.clone()) else {
+            return Ok(None);
+        };
+        let conflict_adapter = SanitizedGitConflict::new();
+        conflict_adapter.mark_conflict_resolved(&session.tab.root_path, &path)?;
+        session.refresh_worktree(&GixGitReader::new());
+        if let Some(next_path) = session.worktree_status.first_conflicted_path().cloned() {
+            session.open_conflict_file(&conflict_adapter, next_path.clone())?;
+            Ok(Some(next_path))
+        } else {
+            session.selected_conflict = None;
+            Ok(None)
+        }
     }
 
     pub fn select_commit_active(&mut self, commit_idx: usize) {
@@ -1151,7 +1308,10 @@ impl WorkspaceManager {
         let res = SanitizedGitHistory::new().merge_into_head(&session.tab.root_path, source_ref_or_oid);
         session.clear_inline_diff();
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
-        res?;
+        if let Err(err) = res {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+            return Err(err);
+        }
         let after_head = session.current_head_oid();
         session.undo_ledger.record(UndoEntry {
             description: format!("Merge '{source_ref_or_oid}'"),
@@ -1172,7 +1332,10 @@ impl WorkspaceManager {
         let res = SanitizedGitHistory::new().rebase_head_onto(&session.tab.root_path, onto_ref_or_oid);
         session.clear_inline_diff();
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
-        res?;
+        if let Err(err) = res {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+            return Err(err);
+        }
         let after_head = session.current_head_oid();
         session.undo_ledger.record(UndoEntry {
             description: format!("Rebase onto '{onto_ref_or_oid}'"),
@@ -1193,7 +1356,10 @@ impl WorkspaceManager {
         let res = SanitizedGitHistory::new().cherry_pick_commit(&session.tab.root_path, target);
         session.clear_inline_diff();
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
-        res?;
+        if let Err(err) = res {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+            return Err(err);
+        }
         let after_head = session.current_head_oid();
         session.undo_ledger.record(UndoEntry {
             description: format!("Cherry-pick {}", target.short()),
@@ -1214,7 +1380,10 @@ impl WorkspaceManager {
         let res = SanitizedGitHistory::new().revert_commit(&session.tab.root_path, target);
         session.clear_inline_diff();
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
-        res?;
+        if let Err(err) = res {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+            return Err(err);
+        }
         let after_head = session.current_head_oid();
         session.undo_ledger.record(UndoEntry {
             description: format!("Revert {}", target.short()),
@@ -1268,6 +1437,9 @@ impl WorkspaceManager {
         let res = SanitizedGitHistory::new().continue_in_progress(&session.tab.root_path, op);
         session.clear_inline_diff();
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        if res.is_err() {
+            session.auto_open_first_conflict_if_any(&SanitizedGitConflict::new());
+        }
         res
     }
 
@@ -1670,5 +1842,91 @@ mod tests {
         session.clear_commit_search();
         assert!(session.commit_search_matches.is_empty());
         assert_eq!(session.commit_search_cursor, None);
+    }
+
+    struct StubConflictReader;
+
+    impl GitConflictPort for StubConflictReader {
+        fn read_conflict_file(
+            &self,
+            _repo_path: &Path,
+            file_path: &Path,
+        ) -> CoreResult<ConflictFile> {
+            Ok(nigito_git::parse_conflict_text(
+                file_path,
+                "<<<<<<< HEAD\nlet x = 1;\n=======\nlet x = 2;\n>>>>>>> feature/x\n",
+            ))
+        }
+
+        fn resolve_conflict_block(
+            &self,
+            _repo_path: &Path,
+            file_path: &Path,
+            _conflict_index: usize,
+            _choice: ConflictResolutionChoice,
+        ) -> CoreResult<ConflictFile> {
+            Ok(nigito_git::parse_conflict_text(file_path, "let x = 2;\n"))
+        }
+
+        fn resolve_all_blocks(
+            &self,
+            _repo_path: &Path,
+            file_path: &Path,
+            _choice: ConflictResolutionChoice,
+        ) -> CoreResult<ConflictFile> {
+            Ok(nigito_git::parse_conflict_text(file_path, "let x = 2;\n"))
+        }
+
+        fn checkout_conflict_side(
+            &self,
+            _repo_path: &Path,
+            _file_path: &Path,
+            _ours: bool,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn mark_conflict_resolved(
+            &self,
+            _repo_path: &Path,
+            _file_path: &Path,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn opening_conflict_file_clears_diff_selection_and_exposes_palette_command() {
+        let mut manager = WorkspaceManager::new();
+        manager.push_tab(sample_tab("ConflictRepo"));
+
+        {
+            let session = manager.active_tab_mut().expect("active tab");
+            session.selected_commit_index = Some(0);
+            session.worktree_status.unstaged.push(ChangedFile {
+                path: PathBuf::from("src/lib.rs"),
+                old_path: None,
+                status: FileChangeStatus::Conflicted,
+                is_binary: false,
+            });
+            session
+                .open_conflict_file(&StubConflictReader, PathBuf::from("src/lib.rs"))
+                .expect("open conflict");
+            assert_eq!(session.selected_commit_index, None);
+            assert!(session.selected_diff.is_none());
+            assert_eq!(
+                session
+                    .selected_conflict
+                    .as_ref()
+                    .map(ConflictFile::conflict_count),
+                Some(1)
+            );
+        }
+
+        let cmds = build_palette_commands(&manager);
+        assert!(
+            cmds.iter()
+                .any(|c| c.action == CommandAction::OpenNextConflict)
+        );
     }
 }

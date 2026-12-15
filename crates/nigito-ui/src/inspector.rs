@@ -37,7 +37,9 @@ fn render_file_row(
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
     let (badge_text, badge_color) = status_badge(file.status, theme);
+    let is_conflicted = !staged && file.status == FileChangeStatus::Conflicted;
     let diff_path: PathBuf = file.path.clone();
+    let resolve_path: PathBuf = file.path.clone();
     let stage_path: PathBuf = file.path.clone();
     let discard_path: PathBuf = file.path.clone();
 
@@ -74,7 +76,25 @@ fn render_file_row(
                 .child(div().w(px(14.0)).text_color(badge_color).child(badge_text))
                 .child(div().text_color(theme.text_primary).child(label)),
         )
-        .child(
+        .child(if is_conflicted {
+            div()
+                .id(("resolve-conflict-file-btn", idx))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.git_warning)
+                .text_color(theme.git_warning)
+                .hover(move |s| s.bg(theme.bg_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.select_diff_file(resolve_path.clone(), false, cx);
+                }))
+                .child("Resolve")
+                .into_any_element()
+        } else {
             div()
                 .flex()
                 .flex_row()
@@ -114,8 +134,9 @@ fn render_file_row(
                             }
                         }))
                         .child(if staged { "−" } else { "+" }),
-                ),
-        )
+                )
+                .into_any_element()
+        })
 }
 
 fn render_file_section(
@@ -154,7 +175,12 @@ fn render_file_section(
                 let is_selected = session
                     .selected_diff_target
                     .as_ref()
-                    .is_some_and(|(p, s)| p == &file.path && *s == expected_source);
+                    .is_some_and(|(p, s)| p == &file.path && *s == expected_source)
+                    || (!staged
+                        && session
+                            .selected_conflict
+                            .as_ref()
+                            .is_some_and(|cf| cf.path == file.path));
                 list = list.child(render_file_row(
                     id_prefix,
                     idx,
@@ -195,7 +221,12 @@ fn render_file_section(
                         let is_selected = session
                             .selected_diff_target
                             .as_ref()
-                            .is_some_and(|(p, s)| p == &entry.path && *s == expected_source);
+                            .is_some_and(|(p, s)| p == &entry.path && *s == expected_source)
+                            || (!staged
+                                && session
+                                    .selected_conflict
+                                    .as_ref()
+                                    .is_some_and(|cf| cf.path == entry.path));
                         list = list.child(render_file_row(
                             id_prefix,
                             idx,

@@ -22,6 +22,7 @@ pub enum CommandAction {
     OpenLocalRepo,
     ToggleTheme,
     OpenCommitSearch,
+    OpenNextConflict,
     RefreshPullRequests,
     OpenCreatePullRequest,
     SwitchTab(usize),
@@ -98,6 +99,16 @@ pub fn build_palette_commands(workspace: &WorkspaceManager) -> Vec<PaletteComman
     }
 
     if let Some(session) = active {
+        let conflict_count = session.worktree_status.conflicted_count();
+        if conflict_count > 0 {
+            commands.push(PaletteCommand {
+                id: "git.resolve_conflict".to_string(),
+                title: format!("Resolve Next Merge Conflict ({conflict_count} remaining)"),
+                category: "Conflicts",
+                shortcut: None,
+                action: CommandAction::OpenNextConflict,
+            });
+        }
         if session.undo_ledger.can_undo() {
             commands.push(PaletteCommand {
                 id: "git.undo".to_string(),

@@ -3,15 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
 };
 use nigito_core::{
-    CancellationToken, CommitOid, CoreError, CreatePullRequestInput, DiffViewMode,
-    FileListViewMode, GitRemotePort, HostingProviderPort, PullRequestMergeMethod, PullStrategy,
-    PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
+    CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
+    DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderPort, PullRequestMergeMethod,
+    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
 };
 use nigito_git::{GitHubProvider, checkout_github_pr};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
@@ -20,6 +21,8 @@ use nigito_session::{
     filter_palette_commands,
 };
 use zeroize::Zeroizing;
+
+use crate::conflict_view::render_conflict_viewport;
 
 use crate::context_menu::{CommitContextMenu, render_commit_context_menu};
 use crate::diff_view::render_diff_viewport;
@@ -1333,7 +1336,26 @@ impl NiGiToShell {
         theme: GpuiTheme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let op = self.workspace.active_tab()?.in_progress_op?;
+        let session = self.workspace.active_tab()?;
+        let op = session.in_progress_op?;
+        let conflicted_count = session.worktree_status.conflicted_count();
+        let status_text = if conflicted_count > 0 {
+            format!(
+                "{} in progress — {conflicted_count} conflicted file(s) remaining.",
+                op.label()
+            )
+        } else {
+            format!(
+                "{} in progress — All conflicts resolved! Ready to Continue or Abort.",
+                op.label()
+            )
+        };
+        let banner_color = if conflicted_count > 0 {
+            theme.git_warning
+        } else {
+            theme.git_added
+        };
+
         Some(
             div()
                 .flex()
@@ -1344,19 +1366,32 @@ impl NiGiToShell {
                 .py_1p5()
                 .bg(theme.bg_elevated)
                 .border_b_1()
-                .border_color(theme.git_warning)
+                .border_color(banner_color)
                 .text_xs()
-                .child(
-                    div().text_color(theme.git_warning).child(format!(
-                        "{} in progress — resolve any conflicts & stage files, then Continue or Abort.",
-                        op.label()
-                    )),
-                )
+                .child(div().text_color(banner_color).child(status_text))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
+                        .when(conflicted_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("sequencer-resolve-next-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.bg_canvas)
+                                    .border_1()
+                                    .border_color(theme.git_warning)
+                                    .text_color(theme.git_warning)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.open_next_conflict(cx);
+                                    }))
+                                    .child(format!("Resolve Next ({conflicted_count})")),
+                            )
+                        })
                         .child(
                             div()
                                 .id("sequencer-continue-btn")
@@ -2163,6 +2198,91 @@ impl NiGiToShell {
         .detach();
     }
 
+    // --- Hito 3.2: Visual 3-Way Conflict Resolver Handlers ---
+
+    pub fn open_next_conflict(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.open_next_conflict_active() {
+            Ok(Some(path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Resolving conflicts in '{}'", path.display()));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice = Some("No conflicted files remain".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_conflict_block(
+        &mut self,
+        conflict_index: usize,
+        choice: ConflictResolutionChoice,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .workspace
+            .resolve_conflict_block_active(conflict_index, choice)
+        {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_all_conflicts(
+        &mut self,
+        choice: ConflictResolutionChoice,
+        cx: &mut Context<Self>,
+    ) {
+        match self.workspace.resolve_all_conflict_blocks_active(choice) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn checkout_conflict_side(&mut self, ours: bool, cx: &mut Context<Self>) {
+        let side_label = if ours { "Current (--ours)" } else { "Incoming (--theirs)" };
+        match self.workspace.checkout_conflict_side_active(ours) {
+            Ok(Some(next_path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Applied {side_label} & staged — next conflict: '{}'",
+                    next_path.display()
+                ));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Applied {side_label} & staged — all conflicts resolved!"
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn mark_conflict_resolved(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.mark_conflict_resolved_active() {
+            Ok(Some(next_path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Marked resolved & staged — next conflict: '{}'",
+                    next_path.display()
+                ));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice =
+                    Some("All conflicts resolved & staged! Click Continue to finish.".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
     // --- Hito 3.1: Global Shortcuts, Command Palette (Ctrl+K) & DAG Commit Search (Ctrl+F) ---
 
     pub fn handle_global_key(
@@ -2215,6 +2335,7 @@ impl NiGiToShell {
             CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
             CommandAction::ToggleTheme => self.toggle_theme(cx),
             CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
+            CommandAction::OpenNextConflict => self.open_next_conflict(cx),
             CommandAction::RefreshPullRequests => self.trigger_refresh_pull_requests(cx),
             CommandAction::OpenCreatePullRequest => self.open_create_pr_modal(window, cx),
             CommandAction::SwitchTab(idx) => self.select_tab(idx, cx),
@@ -2658,7 +2779,9 @@ impl Render for NiGiToShell {
         }
 
         if let Some(session) = self.workspace.active_tab() {
-            let center_pane = if let (Some(diff), Some((_, source))) =
+            let center_pane = if let Some(ref conflict) = session.selected_conflict {
+                render_conflict_viewport(conflict, theme, cx).into_any_element()
+            } else if let (Some(diff), Some((_, source))) =
                 (&session.selected_diff, &session.selected_diff_target)
             {
                 render_diff_viewport(diff, source, session.diff_view_mode, theme, cx)
