@@ -3,7 +3,10 @@ use gpui::{
     Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use nigito_core::{CommitOid, PullStrategy, PushMode, RemoteTransport, ResetMode};
+use nigito_core::{
+    CommitOid, HostingProviderKind, PullStrategy, PushMode, RemoteTransport, ResetMode,
+};
+use nigito_session::{build_palette_commands, filter_palette_commands};
 use zeroize::Zeroizing;
 
 use crate::shell::NiGiToShell;
@@ -19,6 +22,10 @@ pub enum ActiveModal {
     },
     CreateBranch {
         name: String,
+    },
+    RenameBranch {
+        old_name: String,
+        new_name: String,
     },
     Remotes {
         new_name: String,
@@ -62,7 +69,10 @@ pub enum ActiveModal {
         active_field: u8,
     },
     GitHubWorkspace {
+        provider: HostingProviderKind,
+        azure_org: String,
         filter: String,
+        active_field: u8,
     },
     CreatePullRequest {
         title: String,
@@ -70,6 +80,10 @@ pub enum ActiveModal {
         base_branch: String,
         draft: bool,
         active_field: u8,
+    },
+    CommandPalette {
+        query: String,
+        selected_index: usize,
     },
 }
 
@@ -287,6 +301,53 @@ pub fn render_active_modal(
                                 this.submit_create_branch_modal(cx);
                             }))
                             .child("Create Branch"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::RenameBranch { old_name, new_name } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Rename Branch '{old_name}'")),
+            )
+            .child(render_input_box(
+                "rename-branch-input",
+                "NEW BRANCH NAME",
+                new_name.clone(),
+                "feature/renamed-branch",
+                new_name.is_empty(),
+                true,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("rename-branch-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_rename_branch_modal(cx);
+                            }))
+                            .child("Rename Branch"),
                     ),
             )
             .into_any_element(),
@@ -1323,7 +1384,14 @@ pub fn render_active_modal(
                 .into_any_element()
         }
 
-        ActiveModal::GitHubWorkspace { filter } => {
+        ActiveModal::GitHubWorkspace {
+            provider,
+            azure_org,
+            filter,
+            active_field,
+        } => {
+            let selected_provider = *provider;
+            let provider_label = selected_provider.label();
             let repos_root = shell.default_repos_root();
             let query = filter.trim().to_ascii_lowercase();
             let all_repos = shell.workspace().github_workspace_repos();
@@ -1343,7 +1411,7 @@ pub fn render_active_modal(
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .max_h(px(320.0))
+                .max_h(px(300.0))
                 .overflow_y_scroll();
 
             if all_repos.is_empty() {
@@ -1356,7 +1424,10 @@ pub fn render_active_modal(
                         .border_color(theme.border_subtle)
                         .text_xs()
                         .text_color(theme.text_muted)
-                        .child("Click '↻ Sync GitHub Repos' to list your public & private GitHub repositories using your OS Keyring PAT."),
+                        .child(format!(
+                            "Click '↻ Sync {provider_label}' to list repositories using your OS Keyring PAT ({}).",
+                            selected_provider.host()
+                        )),
                 );
             } else if filtered.is_empty() {
                 repo_rows = repo_rows.child(
@@ -1528,7 +1599,7 @@ pub fn render_active_modal(
                             div()
                                 .text_sm()
                                 .text_color(theme.text_primary)
-                                .child("GitHub Workspace Synchronization"),
+                                .child("Hosting Workspace Synchronization"),
                         )
                         .child(
                             div()
@@ -1543,16 +1614,64 @@ pub fn render_active_modal(
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     this.trigger_sync_github_workspace(cx);
                                 }))
-                                .child("↻ Sync GitHub Repos"),
+                                .child(format!("↻ Sync {provider_label}")),
                         ),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(strategy_pill(
+                            "ws-provider-github",
+                            "GitHub",
+                            selected_provider == HostingProviderKind::GitHub,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::GitHub, cx);
+                            }),
+                        ))
+                        .child(strategy_pill(
+                            "ws-provider-gitlab",
+                            "GitLab",
+                            selected_provider == HostingProviderKind::GitLab,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::GitLab, cx);
+                            }),
+                        ))
+                        .child(strategy_pill(
+                            "ws-provider-ado",
+                            "Azure DevOps",
+                            selected_provider == HostingProviderKind::AzureDevOps,
+                            theme,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.select_workspace_provider(HostingProviderKind::AzureDevOps, cx);
+                            }),
+                        )),
+                )
+                .when(selected_provider == HostingProviderKind::AzureDevOps, |el| {
+                    el.child(render_input_box(
+                        "ado-org-input",
+                        "AZURE DEVOPS ORGANIZATION (dev.azure.com/<org>)",
+                        azure_org.clone(),
+                        "my-organization",
+                        azure_org.is_empty(),
+                        *active_field == 1,
+                        1,
+                        theme,
+                        cx,
+                    ))
+                })
                 .child(render_input_box(
                     "gh-workspace-filter-input",
                     "FILTER REPOSITORIES (clone target: ~/Sources/repos/<name>)",
                     filter.clone(),
                     "Type to filter by name or description...",
                     filter.is_empty(),
-                    true,
+                    *active_field == 0,
                     0,
                     theme,
                     cx,
@@ -1569,7 +1688,11 @@ pub fn render_active_modal(
                             div()
                                 .text_xs()
                                 .text_color(theme.text_muted)
-                                .child(format!("{} repositories cached", all_repos.len())),
+                                .child(format!(
+                                    "{} repositories cached ({})",
+                                    all_repos.len(),
+                                    shell.workspace().workspace_provider().label()
+                                )),
                         )
                         .child(cancel_button(theme, cx)),
                 )
@@ -1694,13 +1817,152 @@ pub fn render_active_modal(
                 )
                 .into_any_element()
         }
+
+        ActiveModal::CommandPalette {
+            query,
+            selected_index,
+        } => {
+            let all_commands = build_palette_commands(shell.workspace());
+            let filtered = filter_palette_commands(&all_commands, query);
+            let clamped_selected = if filtered.is_empty() {
+                0
+            } else {
+                (*selected_index).min(filtered.len() - 1)
+            };
+
+            let mut list = div()
+                .id("command-palette-list")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .max_h(px(320.0))
+                .overflow_y_scroll();
+
+            if filtered.is_empty() {
+                list = list.child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child("No matching commands."),
+                );
+            } else {
+                for (idx, cmd) in filtered.into_iter().enumerate() {
+                    let is_selected = idx == clamped_selected;
+                    let action = cmd.action.clone();
+                    list = list.child(
+                        div()
+                            .id(("palette-cmd-row", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if is_selected {
+                                theme.accent_soft
+                            } else {
+                                theme.bg_canvas
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.accent_primary
+                            } else {
+                                theme.bg_canvas
+                            })
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.execute_palette_action(action.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.bg_elevated)
+                                            .text_xs()
+                                            .text_color(theme.text_muted)
+                                            .child(cmd.category),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(cmd.title.clone()),
+                                    ),
+                            )
+                            .when_some(cmd.shortcut, |el, shortcut| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.bg_elevated)
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .child(shortcut),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child("Command Palette"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("↑/↓ navigate · Enter run · Esc close"),
+                        ),
+                )
+                .child(render_input_box(
+                    "command-palette-input",
+                    "TYPE A COMMAND, BRANCH, OR TAB NAME",
+                    query.clone(),
+                    "e.g. fetch, pull, branch, theme, github, ssh...",
+                    query.is_empty(),
+                    true,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(list)
+                .into_any_element()
+        }
     };
 
     div()
         .id("modal-backdrop")
         .track_focus(&focus)
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
-            this.handle_modal_key(event, cx);
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.handle_modal_key(event, window, cx);
         }))
         .flex()
         .items_center()

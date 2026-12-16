@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#181B24"/>
+      <stop offset="100%" stop-color="#0E1016"/>
+    </linearGradient>
+    <linearGradient id="railMain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7C6AF6"/>
+      <stop offset="100%" stop-color="#5B8DEF"/>
+    </linearGradient>
+    <linearGradient id="railBranch" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#2A2F3E" stroke-width="3"/>
+  <!-- Main trunk rail -->
+  <path d="M 42 28 L 42 100" fill="none" stroke="url(#railMain)" stroke-width="8" stroke-linecap="round"/>
+  <!-- Curved feature branch rail (Bezier DAG) -->
+  <path d="M 42 86 C 42 64, 86 72, 86 48 L 86 38" fill="none" stroke="url(#railBranch)" stroke-width="8" stroke-linecap="round"/>
+  <!-- Commit nodes -->
+  <circle cx="42" cy="30" r="10" fill="#0E1016" stroke="#7C6AF6" stroke-width="6"/>
+  <circle cx="42" cy="88" r="10" fill="#5B8DEF" stroke="#0E1016" stroke-width="4"/>
+  <circle cx="86" cy="38" r="10" fill="#34D399" stroke="#0E1016" stroke-width="4"/>
+</svg>

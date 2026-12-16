@@ -4,10 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use crate::error::CoreResult;
 use crate::model::{
-    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest,
-    CreatePullRequestInput, DiffHunk, FileDiff, HostedRepo, InProgressOperation, PullRequestMergeMethod,
-    PullRequestSummary, PullStrategy, PushMode, RemoteInfo, RepositoryTab, ResetMode, StashEntry,
-    WorktreeStatus,
+    BranchRef, ChangedFile, CommitOid, CommitPage, CommitPageRequest, CommitRequest, ConflictFile,
+    ConflictResolutionChoice, CreatePullRequestInput, DiffHunk, FileDiff, HostedRepo,
+    InProgressOperation, PullRequestMergeMethod, PullRequestSummary, PullStrategy, PushMode,
+    RemoteInfo, RepositoryTab, ResetMode, StashEntry, WorktreeStatus,
 };
 use crate::security::{RedactedSecret, SecurityFinding};
 
@@ -66,6 +66,41 @@ pub trait GitStagingPort: Send + Sync {
     fn create_commit(&self, repo_path: &Path, request: &CommitRequest) -> CoreResult<CommitOid>;
 }
 
+/// Visual 2-way / `diff3` conflict parsing, per-block atomic resolution, and index staging (ISP).
+pub trait GitConflictPort: Send + Sync {
+    /// Parses conflict blocks (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`) from a working-tree file.
+    fn read_conflict_file(&self, repo_path: &Path, file_path: &Path) -> CoreResult<ConflictFile>;
+
+    /// Atomically resolves a single conflict block (`conflict_index`) in `file_path` on disk.
+    fn resolve_conflict_block(
+        &self,
+        repo_path: &Path,
+        file_path: &Path,
+        conflict_index: usize,
+        choice: ConflictResolutionChoice,
+    ) -> CoreResult<ConflictFile>;
+
+    /// Atomically resolves all conflict blocks in `file_path` on disk using `choice`.
+    fn resolve_all_blocks(
+        &self,
+        repo_path: &Path,
+        file_path: &Path,
+        choice: ConflictResolutionChoice,
+    ) -> CoreResult<ConflictFile>;
+
+    /// Checks out stage-2 (`ours = true`) or stage-3 (`ours = false`) from the Git index
+    /// (handling binary and delete/modify conflicts) and stages the resolved path.
+    fn checkout_conflict_side(
+        &self,
+        repo_path: &Path,
+        file_path: &Path,
+        ours: bool,
+    ) -> CoreResult<()>;
+
+    /// Verifies no unresolved textual conflict markers remain and stages `file_path` as resolved.
+    fn mark_conflict_resolved(&self, repo_path: &Path, file_path: &Path) -> CoreResult<()>;
+}
+
 /// Stash management operations (`Stash` / `Pop` / `Apply` / `Drop`).
 pub trait GitStashPort: Send + Sync {
     fn stash_push(
@@ -90,6 +125,13 @@ pub trait GitHistoryPort: Send + Sync {
         checkout: bool,
     ) -> CoreResult<()>;
     fn delete_local_branch(&self, repo_path: &Path, branch_name: &str, force: bool) -> CoreResult<()>;
+    fn rename_local_branch(
+        &self,
+        repo_path: &Path,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<()>;
+    fn checkout_remote_branch(&self, repo_path: &Path, remote_branch: &str) -> CoreResult<String>;
     fn create_tag_at(
         &self,
         repo_path: &Path,
@@ -148,6 +190,14 @@ pub trait GitRemotePort: Send + Sync {
 
     fn add_remote(&self, repo_path: &Path, name: &str, url: &str) -> CoreResult<()>;
     fn remove_remote(&self, repo_path: &Path, name: &str) -> CoreResult<()>;
+    fn delete_remote_branch(
+        &self,
+        repo_path: &Path,
+        remote: &str,
+        branch: &str,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()>;
 }
 
 /// Platform-agnostic secure credential storage (KWallet / Secret Service on Linux, Keychain on macOS).

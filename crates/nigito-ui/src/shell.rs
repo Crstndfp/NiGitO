@@ -3,22 +3,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
 };
 use nigito_core::{
-    CancellationToken, CommitOid, CoreError, CreatePullRequestInput, DiffViewMode,
-    FileListViewMode, GitRemotePort, HostingProviderPort, PullRequestMergeMethod, PullStrategy,
-    PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
+    CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
+    DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderKind, PullRequestMergeMethod,
+    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
 };
-use nigito_git::{GitHubProvider, checkout_github_pr};
+use nigito_git::{AzureDevOpsProvider, checkout_hosted_pr, provider_for};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
-use nigito_session::{JsonFileSettingsStore, SettingsStore, WorkspaceManager};
+use nigito_session::{
+    CommandAction, JsonFileSettingsStore, SettingsStore, WorkspaceManager, build_palette_commands,
+    filter_palette_commands,
+};
 use zeroize::Zeroizing;
 
-use crate::context_menu::{CommitContextMenu, render_commit_context_menu};
+use crate::conflict_view::render_conflict_viewport;
+
+use crate::context_menu::{
+    BranchContextMenu, CommitContextMenu, render_branch_context_menu, render_commit_context_menu,
+};
 use crate::diff_view::render_diff_viewport;
 use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
@@ -47,12 +55,42 @@ pub struct NiGiToShell {
     status_notice: Option<String>,
     active_modal: Option<ActiveModal>,
     context_menu: Option<CommitContextMenu>,
+    branch_context_menu: Option<BranchContextMenu>,
     remote_job: Option<ActiveRemoteJob>,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
     summary_focus: FocusHandle,
     description_focus: FocusHandle,
     modal_focus: FocusHandle,
+    commit_search_focus: FocusHandle,
+    root_focus: FocusHandle,
+    ui_font_family: SharedString,
+}
+
+fn resolve_system_ui_font(cx: &mut Context<NiGiToShell>) -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        SharedString::from(".SystemUIFont")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        const PREFERRED: &[&str] = &[
+            "Inter",
+            "Adwaita Sans",
+            "Noto Sans",
+            "Cantarell",
+            "Liberation Sans",
+            "DejaVu Sans",
+        ];
+        let available = cx.text_system().all_font_names();
+        for &candidate in PREFERRED {
+            if available.iter().any(|name| name == candidate) {
+                return SharedString::from(candidate);
+            }
+        }
+        SharedString::from("sans-serif")
+    }
 }
 
 impl NiGiToShell {
@@ -81,6 +119,8 @@ impl NiGiToShell {
         })
         .detach();
 
+        let ui_font_family = resolve_system_ui_font(cx);
+
         Self {
             workspace,
             settings_store,
@@ -88,12 +128,16 @@ impl NiGiToShell {
             status_notice: None,
             active_modal: None,
             context_menu: None,
+            branch_context_menu: None,
             remote_job: None,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
             summary_focus: cx.focus_handle(),
             description_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
+            commit_search_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            ui_font_family,
         }
     }
 
@@ -130,6 +174,11 @@ impl NiGiToShell {
     #[must_use]
     pub fn modal_focus_handle(&self) -> FocusHandle {
         self.modal_focus.clone()
+    }
+
+    #[must_use]
+    pub fn commit_search_focus_handle(&self) -> FocusHandle {
+        self.commit_search_focus.clone()
     }
 
     fn persist_settings(&self) {
@@ -652,6 +701,7 @@ impl NiGiToShell {
                 | ActiveModal::Remotes { active_field, .. }
                 | ActiveModal::CreateTagAt { active_field, .. }
                 | ActiveModal::SshKeys { active_field, .. }
+                | ActiveModal::GitHubWorkspace { active_field, .. }
                 | ActiveModal::CreatePullRequest { active_field, .. }
                 | ActiveModal::PatCredentials { active_field, .. } => {
                     *active_field = field_idx;
@@ -689,6 +739,9 @@ impl NiGiToShell {
             }
             ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
                 name.push_str(text);
+            }
+            ActiveModal::RenameBranch { new_name, .. } => {
+                new_name.push_str(text);
             }
             ActiveModal::CreateTagAt {
                 name,
@@ -735,8 +788,17 @@ impl NiGiToShell {
                 2 => passphrase.push_str(text),
                 _ => test_host.push_str(text),
             },
-            ActiveModal::GitHubWorkspace { filter } => {
-                filter.push_str(text);
+            ActiveModal::GitHubWorkspace {
+                azure_org,
+                filter,
+                active_field,
+                ..
+            } => {
+                if *active_field == 1 {
+                    azure_org.push_str(text);
+                } else {
+                    filter.push_str(text);
+                }
             }
             ActiveModal::CreatePullRequest {
                 title,
@@ -749,13 +811,25 @@ impl NiGiToShell {
                 1 => title.push_str(text),
                 _ => body.push_str(text),
             },
+            ActiveModal::CommandPalette {
+                query,
+                selected_index,
+            } => {
+                query.push_str(text);
+                *selected_index = 0;
+            }
             ActiveModal::SshHostKeyPrompt { .. }
             | ActiveModal::ConfirmHardReset { .. }
             | ActiveModal::BranchDropAction { .. } => {}
         }
     }
 
-    pub fn handle_modal_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub fn handle_modal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.close_modal(cx);
@@ -765,11 +839,38 @@ impl NiGiToShell {
             self.paste_into_modal_field(cx);
             return;
         }
+        if let Some(ActiveModal::CommandPalette {
+            query,
+            selected_index,
+        }) = self.active_modal.as_mut()
+        {
+            if key == "up" || key == "down" {
+                let q = query.clone();
+                let all = build_palette_commands(&self.workspace);
+                let count = filter_palette_commands(&all, &q).len();
+                if count > 0 {
+                    if let Some(ActiveModal::CommandPalette { selected_index, .. }) =
+                        self.active_modal.as_mut()
+                    {
+                        let cur = (*selected_index).min(count - 1);
+                        *selected_index = if key == "down" {
+                            (cur + 1) % count
+                        } else {
+                            (cur + count - 1) % count
+                        };
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            let _ = selected_index;
+        }
         if key == "tab" {
             if let Some(modal) = self.active_modal.as_mut() {
                 match modal {
                     ActiveModal::Clone { active_field, .. }
                     | ActiveModal::CreateTagAt { active_field, .. }
+                    | ActiveModal::GitHubWorkspace { active_field, .. }
                     | ActiveModal::Remotes { active_field, .. } => {
                         *active_field = (*active_field + 1) % 2;
                     }
@@ -803,6 +904,9 @@ impl NiGiToShell {
                     ActiveModal::CreateBranch { name }
                     | ActiveModal::CreateBranchAt { name, .. } => {
                         name.pop();
+                    }
+                    ActiveModal::RenameBranch { new_name, .. } => {
+                        new_name.pop();
                     }
                     ActiveModal::CreateTagAt {
                         name,
@@ -863,8 +967,17 @@ impl NiGiToShell {
                             test_host.pop();
                         }
                     },
-                    ActiveModal::GitHubWorkspace { filter } => {
-                        filter.pop();
+                    ActiveModal::GitHubWorkspace {
+                        azure_org,
+                        filter,
+                        active_field,
+                        ..
+                    } => {
+                        if *active_field == 1 {
+                            azure_org.pop();
+                        } else {
+                            filter.pop();
+                        }
                     }
                     ActiveModal::CreatePullRequest {
                         title,
@@ -883,6 +996,13 @@ impl NiGiToShell {
                             body.pop();
                         }
                     },
+                    ActiveModal::CommandPalette {
+                        query,
+                        selected_index,
+                    } => {
+                        query.pop();
+                        *selected_index = 0;
+                    }
                     ActiveModal::SshHostKeyPrompt { .. }
                     | ActiveModal::ConfirmHardReset { .. }
                     | ActiveModal::BranchDropAction { .. } => {}
@@ -895,6 +1015,7 @@ impl NiGiToShell {
             match self.active_modal {
                 Some(ActiveModal::Clone { .. }) => self.submit_clone_modal(cx),
                 Some(ActiveModal::CreateBranch { .. }) => self.submit_create_branch_modal(cx),
+                Some(ActiveModal::RenameBranch { .. }) => self.submit_rename_branch_modal(cx),
                 Some(ActiveModal::CreateBranchAt { .. }) => self.submit_create_branch_at_modal(cx),
                 Some(ActiveModal::CreateTagAt { .. }) => self.submit_create_tag_at_modal(cx),
                 Some(ActiveModal::Remotes { .. }) => self.submit_add_remote(cx),
@@ -904,6 +1025,17 @@ impl NiGiToShell {
                 }
                 Some(ActiveModal::SshKeys { .. }) => self.submit_generate_ssh_key(cx),
                 Some(ActiveModal::CreatePullRequest { .. }) => self.submit_create_pr_modal(cx),
+                Some(ActiveModal::CommandPalette {
+                    ref query,
+                    selected_index,
+                }) => {
+                    let all = build_palette_commands(&self.workspace);
+                    let filtered = filter_palette_commands(&all, query);
+                    if let Some(cmd) = filtered.get(selected_index.min(filtered.len().saturating_sub(1))) {
+                        let action = cmd.action.clone();
+                        self.execute_palette_action(action, window, cx);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -997,6 +1129,7 @@ impl NiGiToShell {
             }
         }
 
+        self.branch_context_menu = None;
         self.context_menu = Some(CommitContextMenu {
             commit_idx,
             oid: commit.oid.clone(),
@@ -1010,9 +1143,123 @@ impl NiGiToShell {
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        let closed_commit = self.context_menu.take().is_some();
+        let closed_branch = self.branch_context_menu.take().is_some();
+        if closed_commit || closed_branch {
             cx.notify();
         }
+    }
+
+    pub fn open_branch_context_menu(
+        &mut self,
+        branch_name: String,
+        scope: RefScope,
+        is_head: bool,
+        target: CommitOid,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.branch_context_menu = Some(BranchContextMenu {
+            branch_name,
+            scope,
+            is_head,
+            target,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn open_rename_branch_modal(
+        &mut self,
+        old_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::RenameBranch {
+            new_name: old_name.clone(),
+            old_name,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_rename_branch_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenameBranch { old_name, new_name }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        match self.workspace.rename_local_branch_active(&old_name, &new_name) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Renamed branch '{}' to '{}'",
+                    old_name,
+                    new_name.trim()
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn force_delete_local_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.delete_local_branch_with_force_active(name, true) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Force-deleted branch '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn checkout_remote_branch(&mut self, remote_branch: &str, cx: &mut Context<Self>) {
+        match self.workspace.checkout_remote_branch_active(remote_branch) {
+            Ok(local_name) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Checked out remote '{remote_branch}' as local branch '{local_name}'"
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_delete_remote_branch(&mut self, remote_branch: &str, cx: &mut Context<Self>) {
+        let Some((remote_name, branch_name)) = remote_branch.split_once('/') else {
+            self.status_error = Some(format!(
+                "Invalid remote branch '{remote_branch}' (expected '<remote>/<branch>')"
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let repo_path = session.tab.root_path.clone();
+        let remote_owned = remote_name.to_string();
+        let branch_owned = branch_name.to_string();
+        let adapter = self.workspace.remote_adapter();
+
+        self.spawn_remote_job(
+            format!("Deleting remote branch {remote_owned}/{branch_owned}"),
+            true,
+            move |cancel, progress_cb| {
+                adapter
+                    .delete_remote_branch(
+                        &repo_path,
+                        &remote_owned,
+                        &branch_owned,
+                        cancel,
+                        Some(progress_cb),
+                    )
+                    .map(|()| None)
+            },
+            cx,
+        );
     }
 
     pub fn handle_branch_drop_on_commit(
@@ -1265,7 +1512,26 @@ impl NiGiToShell {
         theme: GpuiTheme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let op = self.workspace.active_tab()?.in_progress_op?;
+        let session = self.workspace.active_tab()?;
+        let op = session.in_progress_op?;
+        let conflicted_count = session.worktree_status.conflicted_count();
+        let status_text = if conflicted_count > 0 {
+            format!(
+                "{} in progress — {conflicted_count} conflicted file(s) remaining.",
+                op.label()
+            )
+        } else {
+            format!(
+                "{} in progress — All conflicts resolved! Ready to Continue or Abort.",
+                op.label()
+            )
+        };
+        let banner_color = if conflicted_count > 0 {
+            theme.git_warning
+        } else {
+            theme.git_added
+        };
+
         Some(
             div()
                 .flex()
@@ -1276,19 +1542,32 @@ impl NiGiToShell {
                 .py_1p5()
                 .bg(theme.bg_elevated)
                 .border_b_1()
-                .border_color(theme.git_warning)
+                .border_color(banner_color)
                 .text_xs()
-                .child(
-                    div().text_color(theme.git_warning).child(format!(
-                        "{} in progress — resolve any conflicts & stage files, then Continue or Abort.",
-                        op.label()
-                    )),
-                )
+                .child(div().text_color(banner_color).child(status_text))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .gap_2()
+                        .when(conflicted_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("sequencer-resolve-next-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.bg_canvas)
+                                    .border_1()
+                                    .border_color(theme.git_warning)
+                                    .text_color(theme.git_warning)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.open_next_conflict(cx);
+                                    }))
+                                    .child(format!("Resolve Next ({conflicted_count})")),
+                            )
+                        })
                         .child(
                             div()
                                 .id("sequencer-continue-btn")
@@ -1691,18 +1970,23 @@ impl NiGiToShell {
         );
     }
 
-    // --- Hito 2.4: GitHub Workspaces & Pull Requests (HostingProviderPort) ---
+    // --- Hito 2.4 & 3.3: Multi-Provider Hosting Workspaces & Pull/Merge Requests (OCP) ---
 
-    fn require_github_pat(&mut self, cx: &mut Context<Self>) -> Option<RedactedSecret> {
-        match self.workspace.github_pat() {
+    fn require_provider_pat(
+        &mut self,
+        provider: HostingProviderKind,
+        cx: &mut Context<Self>,
+    ) -> Option<RedactedSecret> {
+        match self.workspace.provider_pat(provider) {
             Ok(Some(secret)) => Some(secret),
             Ok(None) => {
-                self.status_error = Some(
-                    "No GitHub PAT found in OS Keyring — save a 'github.com' PAT to sync workspaces and PRs"
-                        .to_string(),
-                );
+                let host = provider.host().to_string();
+                self.status_error = Some(format!(
+                    "No {} PAT found in OS Keyring — save a '{host}' PAT to sync workspaces & PRs",
+                    provider.label()
+                ));
                 self.active_modal = Some(ActiveModal::PatCredentials {
-                    host: "github.com".to_string(),
+                    host,
                     username: "x-access-token".to_string(),
                     token: Zeroizing::new(String::new()),
                     active_field: 2,
@@ -1718,14 +2002,60 @@ impl NiGiToShell {
         }
     }
 
+    pub fn select_workspace_provider(
+        &mut self,
+        next_provider: HostingProviderKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveModal::GitHubWorkspace {
+            provider,
+            active_field,
+            ..
+        }) = self.active_modal.as_mut()
+        {
+            *provider = next_provider;
+            *active_field = if next_provider == HostingProviderKind::AzureDevOps {
+                1
+            } else {
+                0
+            };
+            cx.notify();
+        }
+    }
+
     pub fn open_github_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        let detected = self.workspace.active_tab().and_then(|s| s.hosted_repo());
+        let default_provider = detected
+            .as_ref()
+            .map(|h| h.provider)
+            .unwrap_or_else(|| self.workspace.workspace_provider());
+        let default_azure_org = detected
+            .as_ref()
+            .filter(|h| h.provider == HostingProviderKind::AzureDevOps)
+            .and_then(|h| h.owner.split('/').next())
+            .unwrap_or("")
+            .to_string();
+
         self.active_modal = Some(ActiveModal::GitHubWorkspace {
+            provider: default_provider,
+            azure_org: default_azure_org,
             filter: String::new(),
+            active_field: if default_provider == HostingProviderKind::AzureDevOps {
+                1
+            } else {
+                0
+            },
         });
         self.modal_focus.focus(window, cx);
         if self.workspace.github_workspace_repos().is_empty()
-            && self.workspace.github_pat().ok().flatten().is_some()
+            && default_provider != HostingProviderKind::AzureDevOps
+            && self
+                .workspace
+                .provider_pat(default_provider)
+                .ok()
+                .flatten()
+                .is_some()
         {
             self.trigger_sync_github_workspace(cx);
         }
@@ -1737,9 +2067,11 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
-        if session.github_owner_repo().is_none() {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        if session.hosted_repo().is_none() {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1777,16 +2109,30 @@ impl NiGiToShell {
     }
 
     pub fn trigger_sync_github_workspace(&mut self, cx: &mut Context<Self>) {
-        let Some(pat) = self.require_github_pat(cx) else {
+        let (provider, azure_org) = match &self.active_modal {
+            Some(ActiveModal::GitHubWorkspace {
+                provider,
+                azure_org,
+                ..
+            }) => (*provider, azure_org.clone()),
+            _ => (self.workspace.workspace_provider(), String::new()),
+        };
+
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
+        let label = provider.label();
         self.status_error = None;
-        self.status_notice = Some("Syncing GitHub workspace repositories...".to_string());
+        self.status_notice = Some(format!("Syncing {label} workspace repositories..."));
         cx.notify();
 
-        let bg_task = cx
-            .background_executor()
-            .spawn(async move { GitHubProvider::new().list_workspace_repos(&pat) });
+        let bg_task = cx.background_executor().spawn(async move {
+            if provider == HostingProviderKind::AzureDevOps {
+                AzureDevOpsProvider::new().list_org_repos(&pat, &azure_org)
+            } else {
+                provider_for(provider).list_workspace_repos(&pat)
+            }
+        });
 
         cx.spawn(async move |this, cx| {
             let outcome = bg_task.await;
@@ -1794,14 +2140,13 @@ impl NiGiToShell {
                 match outcome {
                     Ok(repos) => {
                         let count = repos.len();
-                        shell.workspace.set_github_workspace_repos(repos);
+                        shell.workspace.set_hosting_workspace_repos(provider, repos);
                         shell.status_error = None;
-                        shell.status_notice =
-                            Some(format!("Synced {count} GitHub repositories"));
+                        shell.status_notice = Some(format!("Synced {count} {label} repositories"));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -1849,28 +2194,32 @@ impl NiGiToShell {
     }
 
     pub fn trigger_refresh_pull_requests(&mut self, cx: &mut Context<Self>) {
-        let Some((owner, repo)) = self
-            .workspace
-            .active_tab()
-            .and_then(|s| s.github_owner_repo())
-        else {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        let Some(hosted) = self.workspace.active_tab().and_then(|s| s.hosted_repo()) else {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
-        let Some(pat) = self.require_github_pat(cx) else {
+        let Some(pat) = self.require_provider_pat(hosted.provider, cx) else {
             return;
         };
 
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
         self.status_error = None;
-        self.status_notice = Some(format!("Loading open Pull Requests for {owner}/{repo}..."));
+        self.status_notice = Some(format!(
+            "Loading open {provider_label} PRs/MRs for {owner}/{repo}..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().list_pull_requests(&pat, &owner_bg, &repo_bg)
+            provider_for(provider).list_pull_requests(&pat, &owner_bg, &repo_bg)
         });
 
         cx.spawn(async move |this, cx| {
@@ -1882,12 +2231,12 @@ impl NiGiToShell {
                         shell.workspace.set_active_pull_requests(prs);
                         shell.status_error = None;
                         shell.status_notice = Some(format!(
-                            "Loaded {count} open Pull Request(s) for {owner}/{repo}"
+                            "Loaded {count} open {provider_label} PR/MR(s) for {owner}/{repo}"
                         ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -1920,9 +2269,11 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
-        let Some((owner, repo)) = session.github_owner_repo() else {
-            self.status_error =
-                Some("Active repository does not have a github.com remote".to_string());
+        let Some(hosted) = session.hosted_repo() else {
+            self.status_error = Some(
+                "Active repository does not have a GitHub, GitLab, or Azure DevOps remote"
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1933,7 +2284,11 @@ impl NiGiToShell {
             cx.notify();
             return;
         }
-        let Some(pat) = self.require_github_pat(cx) else {
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
 
@@ -1948,13 +2303,15 @@ impl NiGiToShell {
 
         self.active_modal = None;
         self.status_error = None;
-        self.status_notice = Some(format!("Creating Pull Request in {owner}/{repo}..."));
+        self.status_notice = Some(format!(
+            "Creating {provider_label} PR/MR in {owner}/{repo}..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().create_pull_request(&pat, &owner_bg, &repo_bg, &input)
+            provider_for(provider).create_pull_request(&pat, &owner_bg, &repo_bg, &input)
         });
 
         cx.spawn(async move |this, cx| {
@@ -1970,12 +2327,13 @@ impl NiGiToShell {
                             session.selected_pr_number = Some(pr_num);
                         }
                         shell.status_error = None;
-                        shell.status_notice =
-                            Some(format!("Created Pull Request #{pr_num} in {owner}/{repo}"));
+                        shell.status_notice = Some(format!(
+                            "Created {provider_label} #{pr_num} in {owner}/{repo}"
+                        ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -1998,17 +2356,21 @@ impl NiGiToShell {
         let Some(session) = self.workspace.active_tab() else {
             return;
         };
+        let provider = session
+            .hosted_repo()
+            .map(|h| h.provider)
+            .unwrap_or(HostingProviderKind::GitHub);
         let remote_name = session
             .primary_remote_name()
             .unwrap_or_else(|| "origin".to_string());
         let repo_path = session.tab.root_path.clone();
 
         self.status_error = None;
-        self.status_notice = Some(format!("Fetching & checking out PR #{pr_number}..."));
+        self.status_notice = Some(format!("Fetching & checking out #{pr_number}..."));
         cx.notify();
 
         let bg_task = cx.background_executor().spawn(async move {
-            checkout_github_pr(&repo_path, &remote_name, pr_number)
+            checkout_hosted_pr(&repo_path, &remote_name, provider, pr_number)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2019,7 +2381,7 @@ impl NiGiToShell {
                         shell.workspace.refresh_active();
                         shell.status_error = None;
                         shell.status_notice =
-                            Some(format!("Checked out PR #{pr_number} on '{local_branch}'"));
+                            Some(format!("Checked out #{pr_number} on '{local_branch}'"));
                     }
                     Err(err) => {
                         shell.status_error = Some(err.to_string());
@@ -2037,25 +2399,27 @@ impl NiGiToShell {
         method: PullRequestMergeMethod,
         cx: &mut Context<Self>,
     ) {
-        let Some((owner, repo)) = self
-            .workspace
-            .active_tab()
-            .and_then(|s| s.github_owner_repo())
-        else {
+        let Some(hosted) = self.workspace.active_tab().and_then(|s| s.hosted_repo()) else {
             return;
         };
-        let Some(pat) = self.require_github_pat(cx) else {
+        let provider = hosted.provider;
+        let provider_label = provider.label();
+        let owner = hosted.owner;
+        let repo = hosted.repo;
+        let Some(pat) = self.require_provider_pat(provider, cx) else {
             return;
         };
 
         self.status_error = None;
-        self.status_notice = Some(format!("Merging Pull Request #{pr_number} ({method:?})..."));
+        self.status_notice = Some(format!(
+            "Merging {provider_label} #{pr_number} ({method:?})..."
+        ));
         cx.notify();
 
         let owner_bg = owner.clone();
         let repo_bg = repo.clone();
         let bg_task = cx.background_executor().spawn(async move {
-            GitHubProvider::new().merge_pull_request(&pat, &owner_bg, &repo_bg, pr_number, method)
+            provider_for(provider).merge_pull_request(&pat, &owner_bg, &repo_bg, pr_number, method)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2071,12 +2435,12 @@ impl NiGiToShell {
                         }
                         shell.status_error = None;
                         shell.status_notice = Some(format!(
-                            "Merged Pull Request #{pr_number} in {owner}/{repo}"
+                            "Merged {provider_label} #{pr_number} in {owner}/{repo}"
                         ));
                     }
                     Err(CoreError::AuthenticationRequired { host }) => {
                         shell.status_error = Some(format!(
-                            "GitHub rejected the stored PAT for '{host}' — please update it"
+                            "{provider_label} rejected the stored PAT for '{host}' — please update it"
                         ));
                         shell.active_modal = Some(ActiveModal::PatCredentials {
                             host,
@@ -2093,6 +2457,242 @@ impl NiGiToShell {
             });
         })
         .detach();
+    }
+
+    // --- Hito 3.2: Visual 3-Way Conflict Resolver Handlers ---
+
+    pub fn open_next_conflict(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.open_next_conflict_active() {
+            Ok(Some(path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Resolving conflicts in '{}'", path.display()));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice = Some("No conflicted files remain".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_conflict_block(
+        &mut self,
+        conflict_index: usize,
+        choice: ConflictResolutionChoice,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .workspace
+            .resolve_conflict_block_active(conflict_index, choice)
+        {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_all_conflicts(
+        &mut self,
+        choice: ConflictResolutionChoice,
+        cx: &mut Context<Self>,
+    ) {
+        match self.workspace.resolve_all_conflict_blocks_active(choice) {
+            Ok(()) => self.status_error = None,
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn checkout_conflict_side(&mut self, ours: bool, cx: &mut Context<Self>) {
+        let side_label = if ours { "Current (--ours)" } else { "Incoming (--theirs)" };
+        match self.workspace.checkout_conflict_side_active(ours) {
+            Ok(Some(next_path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Applied {side_label} & staged — next conflict: '{}'",
+                    next_path.display()
+                ));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Applied {side_label} & staged — all conflicts resolved!"
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn mark_conflict_resolved(&mut self, cx: &mut Context<Self>) {
+        match self.workspace.mark_conflict_resolved_active() {
+            Ok(Some(next_path)) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Marked resolved & staged — next conflict: '{}'",
+                    next_path.display()
+                ));
+            }
+            Ok(None) => {
+                self.status_error = None;
+                self.status_notice =
+                    Some("All conflicts resolved & staged! Click Continue to finish.".to_string());
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    // --- Hito 3.1: Global Shortcuts, Command Palette (Ctrl+K) & DAG Commit Search (Ctrl+F) ---
+
+    pub fn handle_global_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
+            self.open_command_palette(window, cx);
+        } else if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+            self.open_commit_search(window, cx);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.active_modal = Some(ActiveModal::CommandPalette {
+            query: String::new(),
+            selected_index: 0,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn execute_palette_action(
+        &mut self,
+        action: CommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        match action {
+            CommandAction::Fetch => self.trigger_fetch(cx),
+            CommandAction::Pull => self.trigger_pull(cx),
+            CommandAction::Push => self.trigger_push(cx),
+            CommandAction::RefreshRepo => self.refresh_active_repo(cx),
+            CommandAction::Undo => self.trigger_undo(cx),
+            CommandAction::Redo => self.trigger_redo(cx),
+            CommandAction::StashPush => self.trigger_stash_push(cx),
+            CommandAction::StashPopLatest => self.trigger_stash_pop(0, cx),
+            CommandAction::OpenCreateBranch => self.open_create_branch_modal(window, cx),
+            CommandAction::OpenRemotes => self.open_remotes_modal(window, cx),
+            CommandAction::OpenGitHubWorkspace => self.open_github_workspace_modal(window, cx),
+            CommandAction::OpenSshKeys => self.open_ssh_keys_modal(window, cx),
+            CommandAction::OpenPatVault => self.open_pat_modal(None, window, cx),
+            CommandAction::OpenCloneRepo => self.open_clone_modal(window, cx),
+            CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
+            CommandAction::ToggleTheme => self.toggle_theme(cx),
+            CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
+            CommandAction::OpenNextConflict => self.open_next_conflict(cx),
+            CommandAction::RefreshPullRequests => self.trigger_refresh_pull_requests(cx),
+            CommandAction::OpenCreatePullRequest => self.open_create_pr_modal(window, cx),
+            CommandAction::SwitchTab(idx) => self.select_tab(idx, cx),
+            CommandAction::CheckoutBranch(name) => self.checkout_branch(&name, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn open_commit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.clear_inline_diff();
+            session.commit_search_open = true;
+            self.commit_search_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_commit_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            session.clear_commit_search();
+            cx.notify();
+        }
+    }
+
+    pub fn step_commit_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let next_idx = self
+            .workspace
+            .active_tab_mut()
+            .and_then(|s| s.step_commit_search(forward));
+        if let Some(commit_idx) = next_idx {
+            self.workspace.select_commit_active(commit_idx);
+            self.graph_scroll_handle
+                .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    pub fn handle_commit_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close_commit_search(cx);
+            return;
+        }
+        if key == "enter" {
+            let forward = !event.keystroke.modifiers.shift;
+            self.step_commit_search(forward, cx);
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "v" {
+            if let Some(clip) = Self::read_clipboard_line(cx) {
+                let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                    let mut next_q = s.commit_search_query.clone();
+                    next_q.push_str(&clip);
+                    s.update_commit_search(next_q)
+                });
+                if let Some(commit_idx) = first_match {
+                    self.workspace.select_commit_active(commit_idx);
+                    self.graph_scroll_handle
+                        .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        if key == "backspace" {
+            let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                let mut next_q = s.commit_search_query.clone();
+                next_q.pop();
+                s.update_commit_search(next_q)
+            });
+            if let Some(commit_idx) = first_match {
+                self.workspace.select_commit_active(commit_idx);
+                self.graph_scroll_handle
+                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            }
+            cx.notify();
+            return;
+        }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            let first_match = self.workspace.active_tab_mut().and_then(|s| {
+                let mut next_q = s.commit_search_query.clone();
+                next_q.push_str(text);
+                s.update_commit_search(next_q)
+            });
+            if let Some(commit_idx) = first_match {
+                self.workspace.select_commit_active(commit_idx);
+                self.graph_scroll_handle
+                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            }
+            cx.notify();
+        }
     }
 
     fn spawn_remote_job<F>(&mut self, label: String, is_push: bool, work: F, cx: &mut Context<Self>)
@@ -2406,10 +3006,16 @@ impl Render for NiGiToShell {
         let win_size = window.viewport_size();
 
         let mut root = div()
+            .id("nigito-shell-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_global_key(event, window, cx);
+            }))
             .relative()
             .flex()
             .flex_col()
             .size_full()
+            .font_family(self.ui_font_family.clone())
             .bg(theme.bg_canvas)
             .text_color(theme.text_primary)
             .child(render_tab_bar(self, theme, cx))
@@ -2435,7 +3041,9 @@ impl Render for NiGiToShell {
         }
 
         if let Some(session) = self.workspace.active_tab() {
-            let center_pane = if let (Some(diff), Some((_, source))) =
+            let center_pane = if let Some(ref conflict) = session.selected_conflict {
+                render_conflict_viewport(conflict, theme, cx).into_any_element()
+            } else if let (Some(diff), Some((_, source))) =
                 (&session.selected_diff, &session.selected_diff_target)
             {
                 render_diff_viewport(diff, source, session.diff_view_mode, theme, cx)
@@ -2473,6 +3081,21 @@ impl Render for NiGiToShell {
                 .unwrap_or_else(|| "HEAD".to_string());
             root = root.child(render_commit_context_menu(
                 menu,
+                &active_branch,
+                win_size,
+                theme,
+                cx,
+            ));
+        }
+
+        if let Some(ref bmenu) = self.branch_context_menu {
+            let active_branch = self
+                .workspace
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            root = root.child(render_branch_context_menu(
+                bmenu,
                 &active_branch,
                 win_size,
                 theme,

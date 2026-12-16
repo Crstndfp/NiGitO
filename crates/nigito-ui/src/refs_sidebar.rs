@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
 use nigito_session::TabSession;
@@ -23,7 +23,11 @@ pub fn render_refs_sidebar(
     let tags_total = session.count_refs(RefScope::Tag);
     let stashes_total = session.stashes.len();
     let prs_total = session.pull_requests.len();
-    let is_github_repo = session.github_owner_repo().is_some();
+    let hosted_repo = session.hosted_repo();
+    let pr_section_title = hosted_repo
+        .as_ref()
+        .map(|h| h.provider.pr_plural_label())
+        .unwrap_or("PULL REQUESTS");
 
     let local_refs = session.filtered_refs(RefScope::Local);
     let remote_refs = session.filtered_refs(RefScope::Remote);
@@ -87,6 +91,8 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in local_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let ctx_target = branch.target.clone();
+                let ctx_name = branch.name.clone();
                 let checkout_name = branch.name.clone();
                 let is_head = branch.is_head;
                 let label = if is_head {
@@ -126,6 +132,19 @@ pub fn render_refs_sidebar(
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                this.open_branch_context_menu(
+                                    ctx_name.clone(),
+                                    RefScope::Local,
+                                    is_head,
+                                    ctx_target.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -212,6 +231,8 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in remote_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let ctx_target = branch.target.clone();
+                let ctx_name = branch.name.clone();
                 let drag_payload = DraggedBranch {
                     branch_name: branch.name.clone(),
                     accent: theme.border_strong,
@@ -236,6 +257,19 @@ pub fn render_refs_sidebar(
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                this.open_branch_context_menu(
+                                    ctx_name.clone(),
+                                    RefScope::Remote,
+                                    false,
+                                    ctx_target.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(branch.name.clone()),
                 );
             }
@@ -427,7 +461,7 @@ pub fn render_refs_sidebar(
                     .text_xs()
                     .text_color(theme.text_muted)
                     .child(format!(
-                        "{} PULL REQUESTS ({prs_total})",
+                        "{} {pr_section_title} ({prs_total})",
                         if session.prs_expanded { "▾" } else { "▸" }
                     )),
             )
@@ -471,14 +505,14 @@ pub fn render_refs_sidebar(
     );
 
     if session.prs_expanded {
-        if !is_github_repo {
+        if hosted_repo.is_none() {
             pr_block = pr_block.child(
                 div()
                     .px_3()
                     .py_0p5()
                     .text_xs()
                     .text_color(theme.text_muted)
-                    .child("No GitHub remote detected"),
+                    .child("No GitHub / GitLab / Azure DevOps remote"),
             );
         } else if session.pull_requests.is_empty() {
             pr_block = pr_block.child(

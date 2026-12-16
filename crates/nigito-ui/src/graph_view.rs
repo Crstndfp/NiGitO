@@ -1,8 +1,8 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, BorderStyle, Bounds, Context, Corners, Edges, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels, StatefulInteractiveElement,
-    Styled, Window, canvas, div, point, px, quad, size, uniform_list,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, size, uniform_list,
 };
 use nigito_core::{BranchRef, RefScope};
 use nigito_graph::GraphRow;
@@ -390,6 +390,7 @@ pub fn render_graph_viewport(
                 };
 
                 let is_selected = tab_session.selected_commit_index == Some(commit_idx);
+                let is_search_match = tab_session.is_commit_search_match(commit_idx);
                 let row_refs = tab_session
                     .refs_by_commit
                     .get(&commit.oid)
@@ -407,6 +408,8 @@ pub fn render_graph_viewport(
                         .gap_3()
                         .bg(if is_selected {
                             theme.bg_active
+                        } else if is_search_match {
+                            theme.accent_soft
                         } else {
                             theme.bg_canvas
                         })
@@ -496,6 +499,126 @@ pub fn render_graph_viewport(
     .flex_1()
     .size_full();
 
+    let search_bar = session.commit_search_open.then(|| {
+        let search_focus = shell.commit_search_focus_handle();
+        let query = session.commit_search_query.clone();
+        let is_empty = query.is_empty();
+        let match_count = session.commit_search_matches.len();
+        let counter_label = if is_empty {
+            "Type to search commits".to_string()
+        } else if match_count == 0 {
+            "0 matches".to_string()
+        } else {
+            let pos = session.commit_search_cursor.map(|c| c + 1).unwrap_or(1);
+            format!("{pos}/{match_count}")
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .bg(theme.bg_elevated)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .id("commit-search-input")
+                    .track_focus(&search_focus)
+                    .flex_1()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.bg_canvas)
+                    .border_1()
+                    .border_color(theme.accent_primary)
+                    .text_xs()
+                    .text_color(if is_empty {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.open_commit_search(window, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
+                        this.handle_commit_search_key(event, cx);
+                    }))
+                    .child(if is_empty {
+                        "Search commits by message, author, or SHA... (Enter: next, Esc: close)"
+                            .to_string()
+                    } else {
+                        query
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_muted)
+                    .child(counter_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("commit-search-prev-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.bg_sidebar)
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.step_commit_search(false, cx);
+                            }))
+                            .child("▲"),
+                    )
+                    .child(
+                        div()
+                            .id("commit-search-next-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.bg_sidebar)
+                            .hover(move |s| s.bg(theme.bg_hover))
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.step_commit_search(true, cx);
+                            }))
+                            .child("▼"),
+                    )
+                    .child(
+                        div()
+                            .id("commit-search-close-btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .hover(move |s| s.text_color(theme.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.close_commit_search(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+    });
+
     div()
         .flex()
         .flex_col()
@@ -503,6 +626,7 @@ pub fn render_graph_viewport(
         .h_full()
         .overflow_hidden()
         .bg(theme.bg_canvas)
+        .children(search_bar)
         .child(header)
         .child(list)
 }

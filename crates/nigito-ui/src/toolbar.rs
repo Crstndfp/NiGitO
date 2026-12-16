@@ -150,6 +150,24 @@ pub fn render_toolbar(
             cx.listener(|this, _ev, window, cx| {
                 this.open_remotes_modal(window, cx);
             }),
+        ))
+        .child(action_btn(
+            "toolbar-search-commits-btn",
+            "Search",
+            has_repo,
+            theme,
+            cx.listener(|this, _ev, window, cx| {
+                this.open_commit_search(window, cx);
+            }),
+        ))
+        .child(action_btn(
+            "toolbar-command-palette-btn",
+            "Ctrl+K",
+            true,
+            theme,
+            cx.listener(|this, _ev, window, cx| {
+                this.open_command_palette(window, cx);
+            }),
         ));
 
     div()
