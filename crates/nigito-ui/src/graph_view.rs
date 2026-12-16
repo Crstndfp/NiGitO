@@ -2,12 +2,14 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, BorderStyle, Bounds, Context, Corners, Edges, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, size, uniform_list,
+    StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px, quad, size,
+    uniform_list,
 };
 use nigito_core::{BranchRef, RefScope};
 use nigito_graph::GraphRow;
 use nigito_session::TabSession;
 
+use crate::avatars::{author_color_index, author_initials};
 use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
@@ -472,11 +474,38 @@ pub fn render_graph_viewport(
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .text_xs()
+                                .child({
+                                    if let Some(avatar_path) =
+                                        this.avatar_path_for_email(&commit.author.email)
+                                    {
+                                        img(avatar_path.clone())
+                                            .size(px(18.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        let badge_bg =
+                                            theme.lane_color(author_color_index(&commit.author.email));
+                                        let initials = author_initials(&commit.author.name);
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(badge_bg)
+                                            .text_color(theme.bg_canvas)
+                                            .text_xs()
+                                            .child(initials)
+                                            .into_any_element()
+                                    }
+                                })
                                 .child(
                                     div()
-                                        .w(px(110.0))
+                                        .w(px(108.0))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_color(theme.text_secondary)

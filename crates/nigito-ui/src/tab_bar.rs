@@ -2,8 +2,6 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     div, px,
 };
-use nigito_core::ThemeMode;
-
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
 
@@ -15,10 +13,7 @@ pub fn render_tab_bar(
 ) -> impl IntoElement {
     let active_idx = shell.workspace().active_index();
     let new_tab_open = shell.is_new_tab_open();
-    let theme_label = match shell.workspace().theme_mode() {
-        ThemeMode::Dark | ThemeMode::System => "Light",
-        ThemeMode::Light => "Dark",
-    };
+    let theme_label = shell.workspace().theme_mode().label();
 
     let mut tab_strip = div()
         .flex()

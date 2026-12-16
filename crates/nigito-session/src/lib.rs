@@ -729,7 +729,13 @@ impl WorkspaceManager {
         self.theme_mode = match self.theme_mode {
             ThemeMode::Dark | ThemeMode::System => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
+            other => other.next_preset(),
         };
+        self.theme_mode
+    }
+
+    pub fn cycle_theme_preset(&mut self) -> ThemeMode {
+        self.theme_mode = self.theme_mode.next_preset();
         self.theme_mode
     }
 

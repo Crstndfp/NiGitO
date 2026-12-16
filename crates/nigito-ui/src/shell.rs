@@ -13,7 +13,8 @@ use gpui::{
 use nigito_core::{
     CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
     DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderKind, PullRequestMergeMethod,
-    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
+    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeMode,
+    ThemeTokens,
 };
 use nigito_git::{AzureDevOpsProvider, checkout_hosted_pr, provider_for};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
@@ -23,6 +24,7 @@ use nigito_session::{
 };
 use zeroize::Zeroizing;
 
+use crate::avatars::{AvatarCache, fetch_github_avatar_to_cache};
 use crate::conflict_view::render_conflict_viewport;
 
 use crate::context_menu::{
@@ -78,6 +80,7 @@ pub struct NiGiToShell {
     new_tab_focus: FocusHandle,
     root_focus: FocusHandle,
     ui_font_family: SharedString,
+    avatar_cache: AvatarCache,
 }
 
 fn resolve_system_ui_font(cx: &mut Context<NiGiToShell>) -> SharedString {
@@ -157,6 +160,7 @@ impl NiGiToShell {
             new_tab_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             ui_font_family,
+            avatar_cache: AvatarCache::default(),
         }
     }
 
@@ -422,9 +426,71 @@ impl NiGiToShell {
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.workspace.toggle_light_dark();
+        let next = self.workspace.cycle_theme_preset();
+        self.status_notice = Some(format!("Theme: {}", next.label()));
         self.persist_settings();
         cx.notify();
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.workspace.set_theme_mode(mode);
+        self.status_notice = Some(format!("Theme: {}", mode.label()));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn avatar_path_for_email(&self, email: &str) -> Option<&PathBuf> {
+        self.avatar_cache.get(email)
+    }
+
+    /// Triggers background non-blocking GitHub avatar downloads for unique commit author emails in the active tab.
+    fn prefetch_active_tab_avatars(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let mut emails: Vec<String> = Vec::new();
+        for commit in session.commits.iter().take(120) {
+            let email = commit.author.email.trim().to_ascii_lowercase();
+            if self.avatar_cache.needs_fetch(&email) && !emails.contains(&email) {
+                emails.push(email);
+            }
+            if emails.len() >= 12 {
+                break;
+            }
+        }
+        if emails.is_empty() {
+            return;
+        }
+        for email in &emails {
+            self.avatar_cache.mark_in_flight(email);
+        }
+        let github_pat = self.workspace.github_pat().ok().flatten();
+        let bg_task = cx.background_executor().spawn(async move {
+            emails
+                .into_iter()
+                .map(|email| {
+                    let path = fetch_github_avatar_to_cache(&email, github_pat.as_ref());
+                    (email, path)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = bg_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                let mut any_found = false;
+                for (email, path) in results {
+                    if path.is_some() {
+                        any_found = true;
+                    }
+                    shell.avatar_cache.insert_result(&email, path);
+                }
+                if any_found {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -2833,6 +2899,7 @@ impl NiGiToShell {
             CommandAction::OpenCloneRepo => self.open_new_tab(window, cx),
             CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
             CommandAction::ToggleTheme => self.toggle_theme(cx),
+            CommandAction::SetTheme(mode) => self.set_theme_mode(mode, cx),
             CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
             CommandAction::OpenNextConflict => self.open_next_conflict(cx),
             CommandAction::RefreshPullRequests => self.trigger_refresh_pull_requests(cx),
@@ -3240,6 +3307,7 @@ impl NiGiToShell {
 
 impl Render for NiGiToShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prefetch_active_tab_avatars(cx);
         let theme = self.resolved_theme();
         let win_size = window.viewport_size();
 
