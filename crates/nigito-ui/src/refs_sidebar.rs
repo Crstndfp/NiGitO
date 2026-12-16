@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
 use nigito_session::TabSession;
@@ -91,6 +91,8 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in local_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let ctx_target = branch.target.clone();
+                let ctx_name = branch.name.clone();
                 let checkout_name = branch.name.clone();
                 let is_head = branch.is_head;
                 let label = if is_head {
@@ -130,6 +132,19 @@ pub fn render_refs_sidebar(
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                this.open_branch_context_menu(
+                                    ctx_name.clone(),
+                                    RefScope::Local,
+                                    is_head,
+                                    ctx_target.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -216,6 +231,8 @@ pub fn render_refs_sidebar(
         } else {
             for (idx, branch) in remote_refs.into_iter().enumerate() {
                 let target = branch.target.clone();
+                let ctx_target = branch.target.clone();
+                let ctx_name = branch.name.clone();
                 let drag_payload = DraggedBranch {
                     branch_name: branch.name.clone(),
                     accent: theme.border_strong,
@@ -240,6 +257,19 @@ pub fn render_refs_sidebar(
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.jump_to_commit(&target, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                this.open_branch_context_menu(
+                                    ctx_name.clone(),
+                                    RefScope::Remote,
+                                    false,
+                                    ctx_target.clone(),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(branch.name.clone()),
                 );
             }

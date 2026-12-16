@@ -437,6 +437,36 @@ impl GitRemotePort for SanitizedGitRemote {
         }
         Ok(())
     }
+
+    fn delete_remote_branch(
+        &self,
+        repo_path: &Path,
+        remote: &str,
+        branch: &str,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()> {
+        let safe_remote = validate_safe_token(remote, "remote name")?;
+        let safe_branch = validate_safe_token(branch, "branch name")?;
+        let remote_url = lookup_remote_url(repo_path, safe_remote);
+        let args = [
+            "push",
+            "--progress",
+            "--delete",
+            "--",
+            safe_remote,
+            safe_branch,
+        ];
+
+        self.run_cancellable_remote(
+            Some(repo_path),
+            "delete remote branch",
+            remote_url.as_deref(),
+            &args,
+            cancel,
+            on_progress,
+        )
+    }
 }
 
 #[cfg(test)]

@@ -24,7 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::conflict_view::render_conflict_viewport;
 
-use crate::context_menu::{CommitContextMenu, render_commit_context_menu};
+use crate::context_menu::{
+    BranchContextMenu, CommitContextMenu, render_branch_context_menu, render_commit_context_menu,
+};
 use crate::diff_view::render_diff_viewport;
 use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
@@ -53,6 +55,7 @@ pub struct NiGiToShell {
     status_notice: Option<String>,
     active_modal: Option<ActiveModal>,
     context_menu: Option<CommitContextMenu>,
+    branch_context_menu: Option<BranchContextMenu>,
     remote_job: Option<ActiveRemoteJob>,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
@@ -125,6 +128,7 @@ impl NiGiToShell {
             status_notice: None,
             active_modal: None,
             context_menu: None,
+            branch_context_menu: None,
             remote_job: None,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
@@ -736,6 +740,9 @@ impl NiGiToShell {
             ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
                 name.push_str(text);
             }
+            ActiveModal::RenameBranch { new_name, .. } => {
+                new_name.push_str(text);
+            }
             ActiveModal::CreateTagAt {
                 name,
                 message,
@@ -898,6 +905,9 @@ impl NiGiToShell {
                     | ActiveModal::CreateBranchAt { name, .. } => {
                         name.pop();
                     }
+                    ActiveModal::RenameBranch { new_name, .. } => {
+                        new_name.pop();
+                    }
                     ActiveModal::CreateTagAt {
                         name,
                         message,
@@ -1005,6 +1015,7 @@ impl NiGiToShell {
             match self.active_modal {
                 Some(ActiveModal::Clone { .. }) => self.submit_clone_modal(cx),
                 Some(ActiveModal::CreateBranch { .. }) => self.submit_create_branch_modal(cx),
+                Some(ActiveModal::RenameBranch { .. }) => self.submit_rename_branch_modal(cx),
                 Some(ActiveModal::CreateBranchAt { .. }) => self.submit_create_branch_at_modal(cx),
                 Some(ActiveModal::CreateTagAt { .. }) => self.submit_create_tag_at_modal(cx),
                 Some(ActiveModal::Remotes { .. }) => self.submit_add_remote(cx),
@@ -1118,6 +1129,7 @@ impl NiGiToShell {
             }
         }
 
+        self.branch_context_menu = None;
         self.context_menu = Some(CommitContextMenu {
             commit_idx,
             oid: commit.oid.clone(),
@@ -1131,9 +1143,123 @@ impl NiGiToShell {
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
+        let closed_commit = self.context_menu.take().is_some();
+        let closed_branch = self.branch_context_menu.take().is_some();
+        if closed_commit || closed_branch {
             cx.notify();
         }
+    }
+
+    pub fn open_branch_context_menu(
+        &mut self,
+        branch_name: String,
+        scope: RefScope,
+        is_head: bool,
+        target: CommitOid,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.branch_context_menu = Some(BranchContextMenu {
+            branch_name,
+            scope,
+            is_head,
+            target,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn open_rename_branch_modal(
+        &mut self,
+        old_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::RenameBranch {
+            new_name: old_name.clone(),
+            old_name,
+        });
+        self.modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_rename_branch_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenameBranch { old_name, new_name }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        match self.workspace.rename_local_branch_active(&old_name, &new_name) {
+            Ok(()) => {
+                self.active_modal = None;
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Renamed branch '{}' to '{}'",
+                    old_name,
+                    new_name.trim()
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn force_delete_local_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.workspace.delete_local_branch_with_force_active(name, true) {
+            Ok(()) => {
+                self.status_error = None;
+                self.status_notice = Some(format!("Force-deleted branch '{name}'"));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn checkout_remote_branch(&mut self, remote_branch: &str, cx: &mut Context<Self>) {
+        match self.workspace.checkout_remote_branch_active(remote_branch) {
+            Ok(local_name) => {
+                self.status_error = None;
+                self.status_notice = Some(format!(
+                    "Checked out remote '{remote_branch}' as local branch '{local_name}'"
+                ));
+            }
+            Err(err) => self.status_error = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_delete_remote_branch(&mut self, remote_branch: &str, cx: &mut Context<Self>) {
+        let Some((remote_name, branch_name)) = remote_branch.split_once('/') else {
+            self.status_error = Some(format!(
+                "Invalid remote branch '{remote_branch}' (expected '<remote>/<branch>')"
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let repo_path = session.tab.root_path.clone();
+        let remote_owned = remote_name.to_string();
+        let branch_owned = branch_name.to_string();
+        let adapter = self.workspace.remote_adapter();
+
+        self.spawn_remote_job(
+            format!("Deleting remote branch {remote_owned}/{branch_owned}"),
+            true,
+            move |cancel, progress_cb| {
+                adapter
+                    .delete_remote_branch(
+                        &repo_path,
+                        &remote_owned,
+                        &branch_owned,
+                        cancel,
+                        Some(progress_cb),
+                    )
+                    .map(|()| None)
+            },
+            cx,
+        );
     }
 
     pub fn handle_branch_drop_on_commit(
@@ -2955,6 +3081,21 @@ impl Render for NiGiToShell {
                 .unwrap_or_else(|| "HEAD".to_string());
             root = root.child(render_commit_context_menu(
                 menu,
+                &active_branch,
+                win_size,
+                theme,
+                cx,
+            ));
+        }
+
+        if let Some(ref bmenu) = self.branch_context_menu {
+            let active_branch = self
+                .workspace
+                .active_tab()
+                .map(|s| s.tab.active_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            root = root.child(render_branch_context_menu(
+                bmenu,
                 &active_branch,
                 win_size,
                 theme,

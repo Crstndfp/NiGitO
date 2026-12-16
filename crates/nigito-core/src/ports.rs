@@ -125,6 +125,13 @@ pub trait GitHistoryPort: Send + Sync {
         checkout: bool,
     ) -> CoreResult<()>;
     fn delete_local_branch(&self, repo_path: &Path, branch_name: &str, force: bool) -> CoreResult<()>;
+    fn rename_local_branch(
+        &self,
+        repo_path: &Path,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<()>;
+    fn checkout_remote_branch(&self, repo_path: &Path, remote_branch: &str) -> CoreResult<String>;
     fn create_tag_at(
         &self,
         repo_path: &Path,
@@ -183,6 +190,14 @@ pub trait GitRemotePort: Send + Sync {
 
     fn add_remote(&self, repo_path: &Path, name: &str, url: &str) -> CoreResult<()>;
     fn remove_remote(&self, repo_path: &Path, name: &str) -> CoreResult<()>;
+    fn delete_remote_branch(
+        &self,
+        repo_path: &Path,
+        remote: &str,
+        branch: &str,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> CoreResult<()>;
 }
 
 /// Platform-agnostic secure credential storage (KWallet / Secret Service on Linux, Keychain on macOS).

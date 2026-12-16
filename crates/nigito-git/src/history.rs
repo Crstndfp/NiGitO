@@ -181,6 +181,53 @@ impl GitHistoryPort for SanitizedGitHistory {
         Ok(())
     }
 
+    fn rename_local_branch(
+        &self,
+        repo_path: &Path,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<()> {
+        let safe_old = validate_branch_name(repo_path, old_name)?;
+        let safe_new = validate_branch_name(repo_path, new_name)?;
+        let output = run_git(repo_path, &["branch", "-m", "--", &safe_old, &safe_new])?;
+        if !output.status.success() {
+            return Err(CoreError::GitWriteFailed(format!(
+                "failed to rename branch '{safe_old}' to '{safe_new}': {}",
+                extract_stderr(&output)
+            )));
+        }
+        Ok(())
+    }
+
+    fn checkout_remote_branch(&self, repo_path: &Path, remote_branch: &str) -> CoreResult<String> {
+        let safe_remote_ref = validate_ref_or_oid(remote_branch, "remote branch")?;
+        let (_, local_name) = safe_remote_ref.split_once('/').ok_or_else(|| {
+            CoreError::GitWriteFailed(format!(
+                "invalid remote branch '{safe_remote_ref}' (expected '<remote>/<branch>')"
+            ))
+        })?;
+        let safe_local = validate_branch_name(repo_path, local_name)?;
+
+        // If a local branch with the same name already exists, switch to it; otherwise track the remote branch.
+        let local_ref = format!("refs/heads/{safe_local}");
+        let exists = run_git(repo_path, &["show-ref", "--verify", "--quiet", &local_ref])
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        let output = if exists {
+            run_git(repo_path, &["checkout", &safe_local, "--"])?
+        } else {
+            run_git(repo_path, &["checkout", "--track", safe_remote_ref])?
+        };
+        if !output.status.success() {
+            return Err(CoreError::GitWriteFailed(format!(
+                "failed to checkout remote branch '{safe_remote_ref}': {}",
+                extract_stderr(&output)
+            )));
+        }
+        Ok(safe_local)
+    }
+
     fn create_tag_at(
         &self,
         repo_path: &Path,
@@ -633,6 +680,19 @@ mod tests {
             .abort_in_progress(&dir, InProgressOperation::Merging)
             .unwrap();
         assert_eq!(history.detect_in_progress(&dir), None);
+
+        // Rename & force-delete an unmerged local branch
+        history
+            .rename_local_branch(&dir, "feature/conflict", "feature/renamed-conflict")
+            .unwrap();
+        assert!(
+            history
+                .delete_local_branch(&dir, "feature/renamed-conflict", false)
+                .is_err()
+        );
+        history
+            .delete_local_branch(&dir, "feature/renamed-conflict", true)
+            .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

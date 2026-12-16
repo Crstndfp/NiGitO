@@ -23,6 +23,10 @@ pub enum ActiveModal {
     CreateBranch {
         name: String,
     },
+    RenameBranch {
+        old_name: String,
+        new_name: String,
+    },
     Remotes {
         new_name: String,
         new_url: String,
@@ -297,6 +301,53 @@ pub fn render_active_modal(
                                 this.submit_create_branch_modal(cx);
                             }))
                             .child("Create Branch"),
+                    ),
+            )
+            .into_any_element(),
+
+        ActiveModal::RenameBranch { old_name, new_name } => div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_primary)
+                    .child(format!("Rename Branch '{old_name}'")),
+            )
+            .child(render_input_box(
+                "rename-branch-input",
+                "NEW BRANCH NAME",
+                new_name.clone(),
+                "feature/renamed-branch",
+                new_name.is_empty(),
+                true,
+                0,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(cancel_button(theme, cx))
+                    .child(
+                        div()
+                            .id("rename-branch-submit-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.accent_primary)
+                            .text_xs()
+                            .text_color(theme.accent_text_on_solid)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.submit_rename_branch_modal(cx);
+                            }))
+                            .child("Rename Branch"),
                     ),
             )
             .into_any_element(),

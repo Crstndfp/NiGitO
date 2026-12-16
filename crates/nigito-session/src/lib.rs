@@ -1288,12 +1288,56 @@ impl WorkspaceManager {
     }
 
     pub fn delete_local_branch_active(&mut self, branch_name: &str) -> CoreResult<()> {
+        self.delete_local_branch_with_force_active(branch_name, false)
+    }
+
+    pub fn delete_local_branch_with_force_active(
+        &mut self,
+        branch_name: &str,
+        force: bool,
+    ) -> CoreResult<()> {
         let Some(session) = self.active_tab_mut() else {
             return Ok(());
         };
-        SanitizedGitHistory::new().delete_local_branch(&session.tab.root_path, branch_name, false)?;
+        SanitizedGitHistory::new().delete_local_branch(&session.tab.root_path, branch_name, force)?;
         session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
         Ok(())
+    }
+
+    pub fn rename_local_branch_active(&mut self, old_name: &str, new_name: &str) -> CoreResult<()> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(());
+        };
+        SanitizedGitHistory::new().rename_local_branch(
+            &session.tab.root_path,
+            old_name,
+            new_name,
+        )?;
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn checkout_remote_branch_active(&mut self, remote_branch: &str) -> CoreResult<String> {
+        let Some(session) = self.active_tab_mut() else {
+            return Ok(String::new());
+        };
+        let prev_branch = session.tab.active_branch.clone();
+        let before_head = session.current_head_oid();
+        let local_name = SanitizedGitHistory::new()
+            .checkout_remote_branch(&session.tab.root_path, remote_branch)?;
+        session.clear_inline_diff();
+        session.load_initial(&GixGitReader::new(), DEFAULT_COMMIT_PAGE_SIZE);
+        let after_head = session.current_head_oid();
+        session.undo_ledger.record(UndoEntry {
+            description: format!("Checkout remote '{remote_branch}'"),
+            kind: UndoActionKind::CheckoutBranch {
+                from_branch: prev_branch,
+                to_branch: local_name.clone(),
+            },
+            before_head,
+            after_head,
+        });
+        Ok(local_name)
     }
 
     pub fn create_tag_at_active(
