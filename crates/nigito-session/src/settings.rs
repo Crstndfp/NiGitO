@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of recent repositories remembered in the welcome view.
 pub const MAX_RECENT_REPOS: usize = 10;
 
+pub const DEFAULT_LEFT_PANEL_WIDTH: u16 = 248;
+pub const DEFAULT_RIGHT_PANEL_WIDTH: u16 = 356;
+
+fn default_left_panel_width() -> u16 {
+    DEFAULT_LEFT_PANEL_WIDTH
+}
+
+fn default_right_panel_width() -> u16 {
+    DEFAULT_RIGHT_PANEL_WIDTH
+}
+
 /// User workspace state persisted under XDG config (`~/.config/nigito/settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -22,6 +33,10 @@ pub struct AppSettings {
     pub default_ssh_key: Option<PathBuf>,
     #[serde(default)]
     pub repo_ssh_keys: HashMap<PathBuf, PathBuf>,
+    #[serde(default = "default_left_panel_width")]
+    pub left_panel_width: u16,
+    #[serde(default = "default_right_panel_width")]
+    pub right_panel_width: u16,
 }
 
 impl Default for AppSettings {
@@ -33,6 +48,8 @@ impl Default for AppSettings {
             recent_repos: Vec::new(),
             default_ssh_key: None,
             repo_ssh_keys: HashMap::new(),
+            left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
+            right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
         }
     }
 }
@@ -154,6 +171,8 @@ mod tests {
             recent_repos: vec![PathBuf::from("/repos/NiGiTo")],
             default_ssh_key: Some(PathBuf::from("/home/dev/.ssh/id_ed25519")),
             repo_ssh_keys: HashMap::new(),
+            left_panel_width: 280,
+            right_panel_width: 400,
         };
 
         store.save(&original).expect("save succeeds");

@@ -15,6 +15,7 @@ use crate::theme::GpuiTheme;
 pub fn render_refs_sidebar(
     shell: &NiGiToShell,
     session: &TabSession,
+    panel_width: f32,
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
@@ -611,7 +612,8 @@ pub fn render_refs_sidebar(
     div()
         .flex()
         .flex_col()
-        .w(px(240.0))
+        .w(px(panel_width))
+        .flex_shrink_0()
         .h_full()
         .p_2p5()
         .gap_2p5()

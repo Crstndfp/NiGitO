@@ -14,15 +14,22 @@ pub fn render_tab_bar(
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
     let active_idx = shell.workspace().active_index();
+    let new_tab_open = shell.is_new_tab_open();
     let theme_label = match shell.workspace().theme_mode() {
         ThemeMode::Dark | ThemeMode::System => "Light",
         ThemeMode::Light => "Dark",
     };
 
-    let mut tab_strip = div().flex().flex_row().items_center().gap_1().flex_1();
+    let mut tab_strip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_1()
+        .overflow_hidden();
 
     for (idx, session) in shell.workspace().tabs().iter().enumerate() {
-        let is_active = Some(idx) == active_idx;
+        let is_active = !new_tab_open && Some(idx) == active_idx;
         let bg = if is_active {
             theme.bg_elevated
         } else {
@@ -78,43 +85,59 @@ pub fn render_tab_bar(
         );
     }
 
-    tab_strip = tab_strip
-        .child(
+    if new_tab_open {
+        tab_strip = tab_strip.child(
             div()
-                .id("open-repo-tab-btn")
-                .px_2()
+                .id("new-tab-active-pill")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2p5()
                 .py_1()
                 .rounded_md()
-                .bg(theme.bg_sidebar)
+                .bg(theme.bg_elevated)
                 .border_1()
-                .border_color(theme.border_subtle)
-                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                .border_color(theme.accent_primary)
                 .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.prompt_open_repository(cx);
-                }))
-                .child("+ Open"),
-        )
-        .child(
-            div()
-                .id("clone-repo-tab-btn")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(theme.bg_sidebar)
-                .border_1()
-                .border_color(theme.border_subtle)
-                .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_clone_modal(window, cx);
-                }))
-                .child("+ Clone"),
+                .text_color(theme.text_primary)
+                .child("New Tab")
+                .child(
+                    div()
+                        .id("new-tab-close-btn")
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .hover(move |s| s.bg(theme.bg_active).text_color(theme.text_primary))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.close_new_tab(cx);
+                        }))
+                        .child("×"),
+                ),
         );
+    }
+
+    tab_strip = tab_strip.child(
+        div()
+            .id("new-tab-plus-btn")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.bg_sidebar)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .hover(move |s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+            .text_xs()
+            .text_color(theme.text_secondary)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.open_new_tab(window, cx);
+            }))
+            .child("+"),
+    );
 
     div()
         .flex()

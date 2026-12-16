@@ -10,6 +10,7 @@ use crate::theme::GpuiTheme;
 
 fn action_btn(
     id: &'static str,
+    icon: &'static str,
     label: &'static str,
     enabled: bool,
     theme: GpuiTheme,
@@ -17,7 +18,12 @@ fn action_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px_2p5()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .px_2()
         .py_1()
         .rounded_md()
         .bg(theme.bg_elevated)
@@ -34,10 +40,20 @@ fn action_btn(
                 .cursor_pointer()
                 .on_click(on_click)
         })
-        .child(label)
+        .child(
+            div()
+                .text_color(if enabled {
+                    theme.accent_primary
+                } else {
+                    theme.text_muted
+                })
+                .child(icon),
+        )
+        .when(!label.is_empty(), |el| el.child(label))
 }
 
-/// Renders the contextual repository/branch breadcrumb and live Git action buttons.
+/// Renders the 3-section toolbar: compact breadcrumb on left, centered iconized Git branch/remote
+/// controls in the middle, and quick utilities (Refresh, Search, Command Palette) on the right.
 pub fn render_toolbar(
     shell: &NiGiToShell,
     active: Option<&TabSession>,
@@ -56,22 +72,49 @@ pub fn render_toolbar(
     let can_pop = active.is_some_and(|s| !s.stashes.is_empty()) && !busy;
     let can_remote = has_repo && !busy;
 
-    let action_bar = div()
+    let left_breadcrumb = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .child(action_btn(
-            "toolbar-refresh-btn",
-            "↻ Refresh",
-            has_repo && !busy,
-            theme,
-            cx.listener(|this, _ev, _win, cx| {
-                this.refresh_active_repo(cx);
-            }),
-        ))
+        .max_w(px(240.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(repo_name.to_string()),
+        )
+        .child(div().text_xs().text_color(theme.text_muted).child("/"))
+        .child(
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(theme.accent_soft)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_xs()
+                .text_color(theme.text_primary)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(branch_name.to_string()),
+        );
+
+    let center_controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_1()
+        .gap_1()
+        .overflow_hidden()
         .child(action_btn(
             "toolbar-undo-btn",
+            "↺",
             "Undo",
             can_undo,
             theme,
@@ -81,6 +124,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-redo-btn",
+            "↻",
             "Redo",
             can_redo,
             theme,
@@ -90,6 +134,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-fetch-btn",
+            "↓",
             "Fetch",
             can_remote,
             theme,
@@ -99,6 +144,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-pull-btn",
+            "⇣",
             "Pull",
             can_remote,
             theme,
@@ -108,6 +154,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-push-btn",
+            "⇡",
             "Push",
             can_remote,
             theme,
@@ -117,6 +164,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-branch-btn",
+            "⑂",
             "Branch",
             has_repo && !busy,
             theme,
@@ -126,6 +174,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-stash-btn",
+            "⤓",
             "Stash",
             can_stash,
             theme,
@@ -135,6 +184,7 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-pop-btn",
+            "⤒",
             "Pop",
             can_pop,
             theme,
@@ -144,15 +194,34 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-remotes-btn",
+            "⇄",
             "Remotes",
             has_repo && !busy,
             theme,
             cx.listener(|this, _ev, window, cx| {
                 this.open_remotes_modal(window, cx);
             }),
+        ));
+
+    let right_utils = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .child(action_btn(
+            "toolbar-refresh-btn",
+            "↻",
+            "",
+            has_repo && !busy,
+            theme,
+            cx.listener(|this, _ev, _win, cx| {
+                this.refresh_active_repo(cx);
+            }),
         ))
         .child(action_btn(
             "toolbar-search-commits-btn",
+            "⌕",
             "Search",
             has_repo,
             theme,
@@ -162,7 +231,8 @@ pub fn render_toolbar(
         ))
         .child(action_btn(
             "toolbar-command-palette-btn",
-            "Ctrl+K",
+            "⌘",
+            "K",
             true,
             theme,
             cx.listener(|this, _ev, window, cx| {
@@ -175,36 +245,14 @@ pub fn render_toolbar(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_2()
         .h(px(44.0))
         .px_3()
         .bg(theme.bg_panel)
         .border_b_1()
         .border_color(theme.border_subtle)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(repo_name.to_string()),
-                )
-                .child(div().text_xs().text_color(theme.text_muted).child("/"))
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme.accent_soft)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .text_xs()
-                        .text_color(theme.text_primary)
-                        .child(branch_name.to_string()),
-                ),
-        )
-        .child(action_bar)
+        .overflow_hidden()
+        .child(left_breadcrumb)
+        .child(center_controls)
+        .child(right_utils)
 }

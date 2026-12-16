@@ -6,8 +6,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, div, px,
 };
 use nigito_core::{
     CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
@@ -47,6 +48,12 @@ struct ActiveRemoteJob {
     cancel: CancellationToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeTarget {
+    Left,
+    Right,
+}
+
 /// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell.
 pub struct NiGiToShell {
     workspace: WorkspaceManager,
@@ -57,12 +64,18 @@ pub struct NiGiToShell {
     context_menu: Option<CommitContextMenu>,
     branch_context_menu: Option<BranchContextMenu>,
     remote_job: Option<ActiveRemoteJob>,
+    resizing_panel: Option<ResizeTarget>,
+    new_tab_open: bool,
+    new_tab_clone_url: String,
+    new_tab_clone_dest: String,
+    new_tab_clone_field: u8,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
     summary_focus: FocusHandle,
     description_focus: FocusHandle,
     modal_focus: FocusHandle,
     commit_search_focus: FocusHandle,
+    new_tab_focus: FocusHandle,
     root_focus: FocusHandle,
     ui_font_family: SharedString,
 }
@@ -130,12 +143,18 @@ impl NiGiToShell {
             context_menu: None,
             branch_context_menu: None,
             remote_job: None,
+            resizing_panel: None,
+            new_tab_open: false,
+            new_tab_clone_url: String::new(),
+            new_tab_clone_dest: String::new(),
+            new_tab_clone_field: 0,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
             summary_focus: cx.focus_handle(),
             description_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
             commit_search_focus: cx.focus_handle(),
+            new_tab_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             ui_font_family,
         }
@@ -181,6 +200,214 @@ impl NiGiToShell {
         self.commit_search_focus.clone()
     }
 
+    #[must_use]
+    pub fn new_tab_focus_handle(&self) -> FocusHandle {
+        self.new_tab_focus.clone()
+    }
+
+    #[must_use]
+    pub fn is_new_tab_open(&self) -> bool {
+        self.new_tab_open
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_url(&self) -> &str {
+        &self.new_tab_clone_url
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_dest(&self) -> &str {
+        &self.new_tab_clone_dest
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_field(&self) -> u8 {
+        self.new_tab_clone_field
+    }
+
+    pub fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.branch_context_menu = None;
+        self.active_modal = None;
+        self.new_tab_open = true;
+        if self.new_tab_clone_dest.is_empty() {
+            self.new_tab_clone_dest = self.default_repos_root().display().to_string();
+        }
+        self.new_tab_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_new_tab(&mut self, cx: &mut Context<Self>) {
+        self.new_tab_open = false;
+        cx.notify();
+    }
+
+    pub fn select_new_tab_clone_field(
+        &mut self,
+        field: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_tab_clone_field = field;
+        self.new_tab_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn paste_into_new_tab_clone_field(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = Self::read_clipboard_line(cx) else {
+            return;
+        };
+        if self.new_tab_clone_field == 0 {
+            self.new_tab_clone_url.push_str(&clip);
+        } else {
+            self.new_tab_clone_dest.push_str(&clip);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_new_tab_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if !self.workspace.tabs().is_empty() {
+                self.new_tab_open = false;
+                cx.notify();
+            }
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "v" {
+            self.paste_into_new_tab_clone_field(cx);
+            return;
+        }
+        if key == "tab" {
+            self.new_tab_clone_field = (self.new_tab_clone_field + 1) % 2;
+            cx.notify();
+            return;
+        }
+        if key == "backspace" {
+            if self.new_tab_clone_field == 0 {
+                self.new_tab_clone_url.pop();
+            } else {
+                self.new_tab_clone_dest.pop();
+            }
+            cx.notify();
+            return;
+        }
+        if key == "enter" {
+            self.submit_new_tab_clone(cx);
+            return;
+        }
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(ref text) = event.keystroke.key_char
+        {
+            if self.new_tab_clone_field == 0 {
+                self.new_tab_clone_url.push_str(text);
+            } else {
+                self.new_tab_clone_dest.push_str(text);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn prompt_new_tab_clone_destination(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Parent Folder for Clone".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let repo_slug = shell
+                    .new_tab_clone_url
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .rsplit(['/', ':'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("cloned-repo");
+                shell.new_tab_clone_dest = folder.join(repo_slug).display().to_string();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_new_tab_clone(&mut self, cx: &mut Context<Self>) {
+        let url = self.new_tab_clone_url.trim().to_string();
+        let dest_raw = self.new_tab_clone_dest.trim().to_string();
+        if url.is_empty() || dest_raw.is_empty() {
+            self.status_error =
+                Some("Remote URL and local destination directory are required".to_string());
+            cx.notify();
+            return;
+        }
+        let mut dest = PathBuf::from(&dest_raw);
+        // If user left the parent repos folder selected, append the repository slug automatically.
+        if dest.is_dir() && !dest.join(".git").exists() {
+            let slug = url
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .rsplit(['/', ':'])
+                .next()
+                .filter(|s| !s.is_empty());
+            if let Some(slug) = slug {
+                dest = dest.join(slug);
+            }
+        }
+        self.new_tab_clone_url.clear();
+        self.new_tab_open = false;
+        let adapter = self.workspace.remote_adapter();
+        self.spawn_remote_job(
+            format!("Cloning {url}"),
+            false,
+            move |cancel, progress_cb| {
+                adapter
+                    .clone_repo(&url, &dest, cancel, Some(progress_cb))
+                    .map(|tab| Some(tab.root_path))
+            },
+            cx,
+        );
+    }
+
+    fn start_panel_resize(&mut self, target: ResizeTarget, cx: &mut Context<Self>) {
+        self.resizing_panel = Some(target);
+        cx.notify();
+    }
+
+    fn handle_panel_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.resizing_panel else {
+            return;
+        };
+        let win_w: f32 = window.viewport_size().width.into();
+        let mouse_x: f32 = event.position.x.into();
+        match target {
+            ResizeTarget::Left => self.workspace.set_left_panel_width(mouse_x),
+            ResizeTarget::Right => self.workspace.set_right_panel_width(win_w - mouse_x),
+        }
+        cx.notify();
+    }
+
+    fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_panel.take().is_some() {
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
     fn persist_settings(&self) {
         if let Err(err) = self.settings_store.save(&self.workspace.to_settings()) {
             tracing::warn!(error = %err, "failed to persist workspace settings");
@@ -201,6 +428,7 @@ impl NiGiToShell {
     }
 
     pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.new_tab_open = false;
         self.workspace.select_tab(idx);
         self.status_error = None;
         self.status_notice = None;
@@ -220,6 +448,7 @@ impl NiGiToShell {
     pub fn open_repository_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match self.workspace.open_local_repository(&path) {
             Ok(_) => {
+                self.new_tab_open = false;
                 self.status_error = None;
                 self.graph_scroll_handle
                     .scroll_to_item(0, ScrollStrategy::Top);
@@ -2592,7 +2821,7 @@ impl NiGiToShell {
             CommandAction::OpenGitHubWorkspace => self.open_github_workspace_modal(window, cx),
             CommandAction::OpenSshKeys => self.open_ssh_keys_modal(window, cx),
             CommandAction::OpenPatVault => self.open_pat_modal(None, window, cx),
-            CommandAction::OpenCloneRepo => self.open_clone_modal(window, cx),
+            CommandAction::OpenCloneRepo => self.open_new_tab(window, cx),
             CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
             CommandAction::ToggleTheme => self.toggle_theme(cx),
             CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
@@ -3011,6 +3240,15 @@ impl Render for NiGiToShell {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_global_key(event, window, cx);
             }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.handle_panel_resize_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    this.finish_panel_resize(cx);
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -3040,7 +3278,14 @@ impl Render for NiGiToShell {
             root = root.child(render_active_modal(self, &modal, theme, cx));
         }
 
-        if let Some(session) = self.workspace.active_tab() {
+        if !self.new_tab_open
+            && let Some(session) = self.workspace.active_tab()
+        {
+            let left_w = self.workspace.left_panel_width();
+            let right_w = self.workspace.right_panel_width();
+            let resizing_left = self.resizing_panel == Some(ResizeTarget::Left);
+            let resizing_right = self.resizing_panel == Some(ResizeTarget::Right);
+
             let center_pane = if let Some(ref conflict) = session.selected_conflict {
                 render_conflict_viewport(conflict, theme, cx).into_any_element()
             } else if let (Some(diff), Some((_, source))) =
@@ -3052,6 +3297,44 @@ impl Render for NiGiToShell {
                 render_graph_viewport(self, session, theme, cx).into_any_element()
             };
 
+            let left_resize_handle = div()
+                .id("left-panel-resize-handle")
+                .w(px(5.0))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .bg(if resizing_left {
+                    theme.accent_primary
+                } else {
+                    theme.bg_canvas
+                })
+                .hover(move |s| s.bg(theme.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.start_panel_resize(ResizeTarget::Left, cx);
+                    }),
+                );
+
+            let right_resize_handle = div()
+                .id("right-panel-resize-handle")
+                .w(px(5.0))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .bg(if resizing_right {
+                    theme.accent_primary
+                } else {
+                    theme.bg_canvas
+                })
+                .hover(move |s| s.bg(theme.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.start_panel_resize(ResizeTarget::Right, cx);
+                    }),
+                );
+
             root = root.child(
                 div()
                     .flex()
@@ -3059,9 +3342,11 @@ impl Render for NiGiToShell {
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .child(render_refs_sidebar(self, session, theme, cx))
+                    .child(render_refs_sidebar(self, session, left_w, theme, cx))
+                    .child(left_resize_handle)
                     .child(center_pane)
-                    .child(render_inspector_panel(self, session, theme, cx)),
+                    .child(right_resize_handle)
+                    .child(render_inspector_panel(self, session, right_w, theme, cx)),
             );
         } else {
             root = root.child(render_welcome_view(self, theme, cx));
