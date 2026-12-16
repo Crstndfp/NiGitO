@@ -3,7 +3,7 @@ use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
     Rgba, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use nigito_core::{CommitOid, RefScope, ResetMode};
+use nigito_core::{CommitOid, HostedRepoRef, HostingProviderKind, RefScope, ResetMode};
 
 use crate::shell::NiGiToShell;
 use crate::theme::GpuiTheme;
@@ -67,6 +67,8 @@ fn menu_item(
         .flex()
         .flex_row()
         .items_center()
+        .w_full()
+        .overflow_hidden()
         .px_2p5()
         .py_1()
         .rounded_sm()
@@ -75,7 +77,33 @@ fn menu_item(
         .text_color(accent_color.unwrap_or(theme.text_primary))
         .cursor_pointer()
         .on_click(on_click)
-        .child(label)
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
+fn hosted_branch_url(hosted: &HostedRepoRef, branch_name: &str) -> String {
+    let clean_branch = branch_name
+        .split_once('/')
+        .filter(|(prefix, _)| *prefix == "origin" || *prefix == "upstream")
+        .map(|(_, rest)| rest)
+        .unwrap_or(branch_name);
+    match hosted.provider {
+        HostingProviderKind::GitHub => {
+            format!("https://github.com/{}/{}/tree/{clean_branch}", hosted.owner, hosted.repo)
+        }
+        HostingProviderKind::GitLab => {
+            format!("https://gitlab.com/{}/{}/-/tree/{clean_branch}", hosted.owner, hosted.repo)
+        }
+        HostingProviderKind::AzureDevOps => format!(
+            "https://dev.azure.com/{}/_git/{}?version=GB{clean_branch}",
+            hosted.owner, hosted.repo
+        ),
+    }
 }
 
 /// Renders the floating Linear/Zed right-click context menu over the workspace.
@@ -86,9 +114,9 @@ pub fn render_commit_context_menu(
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
-    let menu_w = px(264.0);
+    let menu_w = px(348.0);
     let max_x = (window_size.width - menu_w - px(12.0)).max(px(8.0));
-    let max_y = (window_size.height - px(370.0)).max(px(8.0));
+    let max_y = (window_size.height - px(460.0)).max(px(8.0));
     let left = menu.position.x.min(max_x).max(px(8.0));
     let top = menu.position.y.min(max_y).max(px(8.0));
 
@@ -122,6 +150,8 @@ pub fn render_commit_context_menu(
         .left(left)
         .top(top)
         .w(menu_w)
+        .max_h(px(520.0))
+        .overflow_y_scroll()
         .p_1p5()
         .flex()
         .flex_col()
@@ -388,21 +418,23 @@ pub fn render_commit_context_menu(
     })
 }
 
-/// Renders the floating right-click context menu for a `LOCAL` or `REMOTE` branch in the Refs sidebar.
+/// Renders the full, scrollable right-click context menu for a `LOCAL` or `REMOTE` branch in the Refs sidebar.
 pub fn render_branch_context_menu(
     menu: &BranchContextMenu,
     active_branch: &str,
+    hosted_repo: Option<&HostedRepoRef>,
     window_size: gpui::Size<Pixels>,
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
-    let menu_w = px(264.0);
+    let menu_w = px(348.0);
     let max_x = (window_size.width - menu_w - px(12.0)).max(px(8.0));
-    let max_y = (window_size.height - px(280.0)).max(px(8.0));
+    let max_y = (window_size.height - px(480.0)).max(px(8.0));
     let left = menu.position.x.min(max_x).max(px(8.0));
     let top = menu.position.y.min(max_y).max(px(8.0));
 
     let name = menu.branch_name.clone();
+    let short_sha = menu.target.short().to_string();
     let scope_badge = match menu.scope {
         RefScope::Local => "LOCAL BRANCH",
         RefScope::Remote => "REMOTE BRANCH",
@@ -424,6 +456,8 @@ pub fn render_branch_context_menu(
         .left(left)
         .top(top)
         .w(menu_w)
+        .max_h(px(520.0))
+        .overflow_y_scroll()
         .p_1p5()
         .flex()
         .flex_col()
@@ -446,13 +480,137 @@ pub fn render_branch_context_menu(
                 .child(format!("{scope_badge} · {name}")),
         );
 
+    // 1. Remote sync actions (Pull / Push)
+    if menu.scope == RefScope::Local && menu.is_head {
+        card = card
+            .child(menu_item(
+                ("bctx-pull", 0),
+                format!("⇣ Pull '{name}'"),
+                Some(theme.accent_primary),
+                theme,
+                cx.listener(|this, _ev, _win, cx| {
+                    this.close_context_menu(cx);
+                    this.trigger_pull(cx);
+                }),
+            ))
+            .child(menu_item(
+                ("bctx-push", 0),
+                format!("⇡ Push '{name}'"),
+                None,
+                theme,
+                cx.listener(|this, _ev, _win, cx| {
+                    this.close_context_menu(cx);
+                    this.trigger_push(cx);
+                }),
+            ))
+            .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle));
+    }
+
+    // 2. Tip commit & history actions (Create branch, Create tag, Reset, Revert)
+    let oid_branch = menu.target.clone();
+    let oid_tag = menu.target.clone();
+    let oid_soft = menu.target.clone();
+    let oid_mixed = menu.target.clone();
+    let oid_hard = menu.target.clone();
+    let oid_revert = menu.target.clone();
+    let hard_subject = format!("Tip of {name} ({short_sha})");
+    card = card
+        .child(menu_item(
+            ("bctx-create-branch-here", 0),
+            format!("⑂ Create branch here ({short_sha})..."),
+            None,
+            theme,
+            cx.listener(move |this, _ev, window, cx| {
+                this.close_context_menu(cx);
+                this.open_create_branch_at_modal(oid_branch.clone(), window, cx);
+            }),
+        ))
+        .child(menu_item(
+            ("bctx-create-tag-here", 0),
+            format!("🏷 Create tag at {short_sha}..."),
+            None,
+            theme,
+            cx.listener(move |this, _ev, window, cx| {
+                this.close_context_menu(cx);
+                this.open_create_tag_at_modal(oid_tag.clone(), window, cx);
+            }),
+        ))
+        .child(menu_item(
+            ("bctx-reset-soft", 0),
+            format!("↺ Reset '{active_branch}' → Soft ({short_sha})"),
+            None,
+            theme,
+            cx.listener(move |this, _ev, _win, cx| {
+                this.close_context_menu(cx);
+                this.trigger_reset_head(oid_soft.clone(), ResetMode::Soft, cx);
+            }),
+        ))
+        .child(menu_item(
+            ("bctx-reset-mixed", 0),
+            format!("↺ Reset '{active_branch}' → Mixed ({short_sha})"),
+            None,
+            theme,
+            cx.listener(move |this, _ev, _win, cx| {
+                this.close_context_menu(cx);
+                this.trigger_reset_head(oid_mixed.clone(), ResetMode::Mixed, cx);
+            }),
+        ))
+        .child(menu_item(
+            ("bctx-reset-hard", 0),
+            format!("⚠ Reset '{active_branch}' → Hard ({short_sha})..."),
+            Some(theme.git_warning),
+            theme,
+            cx.listener(move |this, _ev, window, cx| {
+                this.close_context_menu(cx);
+                this.open_confirm_hard_reset_modal(
+                    oid_hard.clone(),
+                    hard_subject.clone(),
+                    window,
+                    cx,
+                );
+            }),
+        ))
+        .child(menu_item(
+            ("bctx-revert-tip", 0),
+            format!("↶ Revert tip commit ({short_sha})"),
+            None,
+            theme,
+            cx.listener(move |this, _ev, _win, cx| {
+                this.close_context_menu(cx);
+                this.trigger_revert_commit(oid_revert.clone(), cx);
+            }),
+        ));
+
+    // 3. Hosting PR/MR shortcut when hosted on GitHub / GitLab / Azure DevOps
+    if let Some(hosted) = hosted_repo {
+        let pr_label = match hosted.provider {
+            HostingProviderKind::GitLab => format!("⑂ Start Merge Request from '{name}'..."),
+            _ => format!("⑂ Start Pull Request from '{name}'..."),
+        };
+        card = card
+            .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
+            .child(menu_item(
+                ("bctx-start-pr", 0),
+                pr_label,
+                Some(theme.accent_primary),
+                theme,
+                cx.listener(|this, _ev, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_create_pr_modal(window, cx);
+                }),
+            ));
+    }
+
+    card = card.child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle));
+
+    // 4. Branch-specific management actions
     match menu.scope {
         RefScope::Local => {
             if !menu.is_head {
                 let b_checkout = name.clone();
                 card = card.child(menu_item(
                     ("bctx-checkout", 0),
-                    format!("Checkout '{name}'"),
+                    format!("✓ Checkout '{name}'"),
                     Some(theme.accent_primary),
                     theme,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -465,7 +623,7 @@ pub fn render_branch_context_menu(
             let b_rename = name.clone();
             card = card.child(menu_item(
                 ("bctx-rename", 0),
-                format!("Rename '{name}'..."),
+                format!("✎ Rename '{name}'..."),
                 None,
                 theme,
                 cx.listener(move |this, _ev, window, cx| {
@@ -480,10 +638,9 @@ pub fn render_branch_context_menu(
                 let b_del = name.clone();
                 let b_force_del = name.clone();
                 card = card
-                    .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
                     .child(menu_item(
                         ("bctx-merge", 0),
-                        format!("Merge '{name}' into '{active_branch}'"),
+                        format!("⇄ Merge '{name}' into '{active_branch}'"),
                         None,
                         theme,
                         cx.listener(move |this, _ev, _win, cx| {
@@ -493,7 +650,7 @@ pub fn render_branch_context_menu(
                     ))
                     .child(menu_item(
                         ("bctx-rebase", 0),
-                        format!("Rebase '{active_branch}' onto '{name}'"),
+                        format!("⇄ Rebase '{active_branch}' onto '{name}'"),
                         None,
                         theme,
                         cx.listener(move |this, _ev, _win, cx| {
@@ -501,10 +658,9 @@ pub fn render_branch_context_menu(
                             this.trigger_rebase_onto(&b_rebase, cx);
                         }),
                     ))
-                    .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
                     .child(menu_item(
                         ("bctx-delete", 0),
-                        format!("Delete Branch '{name}' (-d)"),
+                        format!("× Delete '{name}' (-d)"),
                         Some(theme.git_deleted),
                         theme,
                         cx.listener(move |this, _ev, _win, cx| {
@@ -514,7 +670,7 @@ pub fn render_branch_context_menu(
                     ))
                     .child(menu_item(
                         ("bctx-force-delete", 0),
-                        format!("Force Delete '{name}' (-D)"),
+                        format!("× Force Delete '{name}' (-D)"),
                         Some(theme.git_deleted),
                         theme,
                         cx.listener(move |this, _ev, _win, cx| {
@@ -532,7 +688,7 @@ pub fn render_branch_context_menu(
             card = card
                 .child(menu_item(
                     ("bctx-remote-checkout", 0),
-                    format!("Checkout '{name}' as Local Branch"),
+                    format!("✓ Checkout '{name}' as Local Branch"),
                     Some(theme.accent_primary),
                     theme,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -540,10 +696,9 @@ pub fn render_branch_context_menu(
                         this.checkout_remote_branch(&rb_checkout, cx);
                     }),
                 ))
-                .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
                 .child(menu_item(
                     ("bctx-remote-merge", 0),
-                    format!("Merge '{name}' into '{active_branch}'"),
+                    format!("⇄ Merge '{name}' into '{active_branch}'"),
                     None,
                     theme,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -553,7 +708,7 @@ pub fn render_branch_context_menu(
                 ))
                 .child(menu_item(
                     ("bctx-remote-rebase", 0),
-                    format!("Rebase '{active_branch}' onto '{name}'"),
+                    format!("⇄ Rebase '{active_branch}' onto '{name}'"),
                     None,
                     theme,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -561,10 +716,9 @@ pub fn render_branch_context_menu(
                         this.trigger_rebase_onto(&rb_rebase, cx);
                     }),
                 ))
-                .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
                 .child(menu_item(
                     ("bctx-remote-delete", 0),
-                    format!("Delete Remote Branch '{name}'"),
+                    format!("× Delete Remote Branch '{name}'"),
                     Some(theme.git_deleted),
                     theme,
                     cx.listener(move |this, _ev, _win, cx| {
@@ -577,7 +731,7 @@ pub fn render_branch_context_menu(
             let t_del = name.clone();
             card = card.child(menu_item(
                 ("bctx-tag-delete", 0),
-                format!("Delete Tag '{name}'"),
+                format!("× Delete Tag '{name}'"),
                 Some(theme.git_deleted),
                 theme,
                 cx.listener(move |this, _ev, _win, cx| {
@@ -588,9 +742,12 @@ pub fn render_branch_context_menu(
         }
     }
 
-    let copy_name = name;
+    // 5. Navigation & Copy actions
+    let copy_name = name.clone();
+    let copy_sha = menu.target.as_str().to_string();
     let jump_target = menu.target.clone();
-    card.child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
+    card = card
+        .child(div().my_0p5().h(px(1.0)).bg(theme.border_subtle))
         .child(menu_item(
             ("bctx-jump-commit", 0),
             "Jump to Tip Commit in Graph".to_string(),
@@ -611,4 +768,30 @@ pub fn render_branch_context_menu(
                 this.copy_text_to_clipboard(copy_name.clone(), "Copied branch name to clipboard", cx);
             }),
         ))
+        .child(menu_item(
+            ("bctx-copy-sha", 0),
+            format!("Copy Commit SHA ({short_sha})"),
+            Some(theme.text_secondary),
+            theme,
+            cx.listener(move |this, _ev, _win, cx| {
+                this.close_context_menu(cx);
+                this.copy_text_to_clipboard(copy_sha.clone(), "Copied commit SHA to clipboard", cx);
+            }),
+        ));
+
+    if let Some(hosted) = hosted_repo {
+        let link = hosted_branch_url(hosted, &name);
+        card = card.child(menu_item(
+            ("bctx-copy-link", 0),
+            format!("Copy Link to Branch ({})", hosted.provider.label()),
+            Some(theme.text_secondary),
+            theme,
+            cx.listener(move |this, _ev, _win, cx| {
+                this.close_context_menu(cx);
+                this.copy_text_to_clipboard(link.clone(), "Copied branch URL to clipboard", cx);
+            }),
+        ));
+    }
+
+    card
 }

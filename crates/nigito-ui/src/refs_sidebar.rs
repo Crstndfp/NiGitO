@@ -4,7 +4,7 @@ use gpui::{
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
-use nigito_session::TabSession;
+use nigito_session::{BranchTreeRow, TabSession, build_branch_tree_rows};
 
 use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
@@ -90,93 +90,151 @@ pub fn render_refs_sidebar(
                     .child("No local branches"),
             );
         } else {
-            for (idx, branch) in local_refs.into_iter().enumerate() {
-                let target = branch.target.clone();
-                let ctx_target = branch.target.clone();
-                let ctx_name = branch.name.clone();
-                let checkout_name = branch.name.clone();
-                let is_head = branch.is_head;
-                let label = if is_head {
-                    format!("● {}", branch.name)
-                } else {
-                    format!("  {}", branch.name)
-                };
-
-                let drag_payload = DraggedBranch {
-                    branch_name: branch.name.clone(),
-                    accent: theme.accent_primary,
-                    bg: theme.bg_sidebar,
-                    text: theme.text_primary,
-                };
-
-                local_block = local_block.child(
-                    div()
-                        .id(("local-ref", idx))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(if is_head {
-                            theme.accent_soft
-                        } else {
-                            theme.bg_sidebar
-                        })
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_drag(drag_payload, |info, _pos, _win, cx| {
-                            cx.new(|_| info.clone())
-                        })
-                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                            this.jump_to_commit(&target, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
-                                this.open_branch_context_menu(
-                                    ctx_name.clone(),
-                                    RefScope::Local,
-                                    is_head,
-                                    ctx_target.clone(),
-                                    event.position,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
+            let tree_rows = build_branch_tree_rows(
+                "local",
+                &local_refs,
+                &session.collapsed_branch_folders,
+            );
+            for (idx, row) in tree_rows.into_iter().enumerate() {
+                match row {
+                    BranchTreeRow::Folder {
+                        depth,
+                        folder_key,
+                        name,
+                        branch_count,
+                        expanded,
+                    } => {
+                        let key_for_click = folder_key;
+                        local_block = local_block.child(
                             div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(if is_head {
-                                    theme.text_primary
+                                .id(("local-folder", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pl(px(8.0 + (depth as f32) * 14.0))
+                                .pr_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.toggle_branch_folder(key_for_click.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_secondary)
+                                        .child(format!(
+                                            "{} 📁 {name}",
+                                            if expanded { "▾" } else { "▸" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(branch_count.to_string()),
+                                ),
+                        );
+                    }
+                    BranchTreeRow::Branch {
+                        depth,
+                        leaf_name,
+                        branch,
+                    } => {
+                        let target = branch.target.clone();
+                        let ctx_target = branch.target.clone();
+                        let ctx_name = branch.name.clone();
+                        let checkout_name = branch.name.clone();
+                        let is_head = branch.is_head;
+                        let label = if is_head {
+                            format!("● {leaf_name}")
+                        } else {
+                            format!("⑂ {leaf_name}")
+                        };
+
+                        let drag_payload = DraggedBranch {
+                            branch_name: branch.name.clone(),
+                            accent: theme.accent_primary,
+                            bg: theme.bg_sidebar,
+                            text: theme.text_primary,
+                        };
+
+                        local_block = local_block.child(
+                            div()
+                                .id(("local-ref", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pl(px(8.0 + (depth as f32) * 14.0))
+                                .pr_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(if is_head {
+                                    theme.accent_soft
                                 } else {
-                                    theme.text_secondary
+                                    theme.bg_sidebar
                                 })
-                                .child(label),
-                        )
-                        .when(!is_head, |el| {
-                            el.child(
-                                div()
-                                    .id(("checkout-local-ref", idx))
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_color(theme.text_muted)
-                                    .hover(move |s| {
-                                        s.bg(theme.bg_elevated).text_color(theme.text_primary)
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                        cx.stop_propagation();
-                                        this.checkout_branch(&checkout_name, cx);
-                                    }))
-                                    .child("↵"),
-                            )
-                        }),
-                );
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_drag(drag_payload, |info, _pos, _win, cx| {
+                                    cx.new(|_| info.clone())
+                                })
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.jump_to_commit(&target, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                        this.open_branch_context_menu(
+                                            ctx_name.clone(),
+                                            RefScope::Local,
+                                            is_head,
+                                            ctx_target.clone(),
+                                            event.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(if is_head {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .child(label),
+                                )
+                                .when(!is_head, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("checkout-local-ref", idx))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .text_color(theme.text_muted)
+                                            .hover(move |s| {
+                                                s.bg(theme.bg_elevated)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                this.checkout_branch(&checkout_name, cx);
+                                            }))
+                                            .child("↵"),
+                                    )
+                                }),
+                        );
+                    }
+                }
             }
         }
     }
@@ -230,49 +288,107 @@ pub fn render_refs_sidebar(
                     .child("No remote branches"),
             );
         } else {
-            for (idx, branch) in remote_refs.into_iter().enumerate() {
-                let target = branch.target.clone();
-                let ctx_target = branch.target.clone();
-                let ctx_name = branch.name.clone();
-                let drag_payload = DraggedBranch {
-                    branch_name: branch.name.clone(),
-                    accent: theme.border_strong,
-                    bg: theme.bg_sidebar,
-                    text: theme.text_primary,
-                };
-                remote_block = remote_block.child(
-                    div()
-                        .id(("remote-ref", idx))
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .hover(move |s| s.bg(theme.bg_hover))
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_drag(drag_payload, |info, _pos, _win, cx| {
-                            cx.new(|_| info.clone())
-                        })
-                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                            this.jump_to_commit(&target, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
-                                this.open_branch_context_menu(
-                                    ctx_name.clone(),
-                                    RefScope::Remote,
-                                    false,
-                                    ctx_target.clone(),
-                                    event.position,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(branch.name.clone()),
-                );
+            let tree_rows = build_branch_tree_rows(
+                "remote",
+                &remote_refs,
+                &session.collapsed_branch_folders,
+            );
+            for (idx, row) in tree_rows.into_iter().enumerate() {
+                match row {
+                    BranchTreeRow::Folder {
+                        depth,
+                        folder_key,
+                        name,
+                        branch_count,
+                        expanded,
+                    } => {
+                        let key_for_click = folder_key;
+                        let icon = if depth == 0 { "☁" } else { "📁" };
+                        remote_block = remote_block.child(
+                            div()
+                                .id(("remote-folder", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pl(px(8.0 + (depth as f32) * 14.0))
+                                .pr_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.toggle_branch_folder(key_for_click.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_secondary)
+                                        .child(format!(
+                                            "{} {icon} {name}",
+                                            if expanded { "▾" } else { "▸" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(branch_count.to_string()),
+                                ),
+                        );
+                    }
+                    BranchTreeRow::Branch {
+                        depth,
+                        leaf_name,
+                        branch,
+                    } => {
+                        let target = branch.target.clone();
+                        let ctx_target = branch.target.clone();
+                        let ctx_name = branch.name.clone();
+                        let drag_payload = DraggedBranch {
+                            branch_name: branch.name.clone(),
+                            accent: theme.border_strong,
+                            bg: theme.bg_sidebar,
+                            text: theme.text_primary,
+                        };
+                        remote_block = remote_block.child(
+                            div()
+                                .id(("remote-ref", idx))
+                                .pl(px(8.0 + (depth as f32) * 14.0))
+                                .pr_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(move |s| s.bg(theme.bg_hover))
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_drag(drag_payload, |info, _pos, _win, cx| {
+                                    cx.new(|_| info.clone())
+                                })
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.jump_to_commit(&target, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                                        this.open_branch_context_menu(
+                                            ctx_name.clone(),
+                                            RefScope::Remote,
+                                            false,
+                                            ctx_target.clone(),
+                                            event.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(format!("⑂ {leaf_name}")),
+                        );
+                    }
+                }
             }
         }
     }

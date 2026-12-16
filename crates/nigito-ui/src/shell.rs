@@ -547,6 +547,15 @@ impl NiGiToShell {
         }
     }
 
+    pub fn toggle_branch_folder(&mut self, folder_key: String, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            if !session.collapsed_branch_folders.remove(&folder_key) {
+                session.collapsed_branch_folders.insert(folder_key);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn focus_refs_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focus.focus(window, cx);
     }
@@ -3379,9 +3388,14 @@ impl Render for NiGiToShell {
                 .active_tab()
                 .map(|s| s.tab.active_branch.clone())
                 .unwrap_or_else(|| "HEAD".to_string());
+            let hosted_repo = self
+                .workspace
+                .active_tab()
+                .and_then(|s| s.hosted_repo());
             root = root.child(render_branch_context_menu(
                 bmenu,
                 &active_branch,
+                hosted_repo.as_ref(),
                 win_size,
                 theme,
                 cx,

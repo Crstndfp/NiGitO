@@ -8,7 +8,7 @@ pub mod diff_layout;
 pub mod settings;
 pub mod tree_view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ pub use settings::{
     AppSettings, DEFAULT_LEFT_PANEL_WIDTH, DEFAULT_RIGHT_PANEL_WIDTH, JsonFileSettingsStore,
     MAX_RECENT_REPOS, SettingsStore,
 };
-pub use tree_view::{FileTreeRow, build_file_tree_rows};
+pub use tree_view::{BranchTreeRow, FileTreeRow, build_branch_tree_rows, build_file_tree_rows};
 
 /// Number of commits loaded per page to keep startup instantaneous on large repositories.
 pub const DEFAULT_COMMIT_PAGE_SIZE: usize = 500;
@@ -86,6 +86,7 @@ pub struct TabSession {
     pub tags_expanded: bool,
     pub stashes_expanded: bool,
     pub prs_expanded: bool,
+    pub collapsed_branch_folders: HashSet<String>,
     pub refs_filter: String,
     pub commit_search_open: bool,
     pub commit_search_query: String,
@@ -130,6 +131,7 @@ impl TabSession {
             tags_expanded: false,
             stashes_expanded: true,
             prs_expanded: true,
+            collapsed_branch_folders: HashSet::new(),
             refs_filter: String::new(),
             commit_search_open: false,
             commit_search_query: String::new(),
