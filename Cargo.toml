@@ -43,3 +43,10 @@ zeroize = "1"
 # Native GPU UI framework
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

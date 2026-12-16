@@ -1,0 +1,48 @@
+# Maintainer: Carlos Flores <cflores@nigito.dev>
+pkgname=nigito
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast, secure native Rust + GPUI desktop Git client"
+arch=('x86_64' 'aarch64')
+url="https://github.com/cflores/NiGiTo"
+license=('MIT' 'Apache-2.0')
+depends=(
+  'git'
+  'openssh'
+  'curl'
+  'fontconfig'
+  'freetype2'
+  'wayland'
+  'libxcb'
+  'libxkbcommon'
+  'libxcursor'
+  'libxi'
+  'vulkan-icd-loader'
+)
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'kwallet: KDE Plasma Secret Service backend for HTTPS PAT & SSH passphrase vault'
+  'gnome-keyring: GNOME Secret Service backend for HTTPS PAT & SSH passphrase vault'
+)
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p nigito
+}
+
+check() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "target/release/nigito" "$pkgdir/usr/bin/nigito"
+  install -Dm644 "packaging/linux/nigito.desktop" "$pkgdir/usr/share/applications/nigito.desktop"
+  install -Dm644 "packaging/linux/nigito.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/nigito.svg"
+}

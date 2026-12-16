@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=NiGiTo
+GenericName=Git Client
+Comment=Fast, secure native Rust + GPUI Git desktop client
+Exec=nigito %F
+Icon=nigito
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;vcs;diff;merge;rebase;github;gitlab;azure;
+StartupNotify=true
+StartupWMClass=NiGiTo
