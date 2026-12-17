@@ -8,6 +8,7 @@ use nigito_session::{BranchTreeRow, TabSession, build_branch_tree_rows};
 
 use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
+use crate::text_input::render_single_line_text;
 use crate::theme::GpuiTheme;
 
 /// Renders the left Refs navigation sidebar with live filter, collapsible
@@ -37,6 +38,8 @@ pub fn render_refs_sidebar(
     let filter_text = session.refs_filter.clone();
     let filter_is_empty = filter_text.is_empty();
     let filter_focus = shell.filter_focus_handle();
+    let filter_focused = shell.is_field_focused("refs_filter");
+    let (filter_cursor, filter_sel) = shell.text_cursor_state("refs_filter", &filter_text);
 
     let mut sections = div()
         .id("refs-sidebar-scroll")
@@ -749,7 +752,11 @@ pub fn render_refs_sidebar(
                 .rounded_md()
                 .bg(theme.bg_canvas)
                 .border_1()
-                .border_color(theme.border_subtle)
+                .border_color(if filter_focused {
+                    theme.accent_primary
+                } else {
+                    theme.border_subtle
+                })
                 .text_xs()
                 .cursor_text()
                 .on_click(cx.listener(|this, _ev, window, cx| {
@@ -758,22 +765,17 @@ pub fn render_refs_sidebar(
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                     this.handle_refs_filter_key(event, cx);
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(if filter_is_empty {
-                            theme.text_muted
-                        } else {
-                            theme.text_primary
-                        })
-                        .child(if filter_is_empty {
-                            "Filter branches (click & type)".to_string()
-                        } else {
-                            filter_text
-                        }),
-                )
+                .child(div().flex_1().overflow_hidden().child(
+                    render_single_line_text(
+                        &filter_text,
+                        false,
+                        "Filter branches (click & type)",
+                        filter_cursor,
+                        filter_focused,
+                        filter_sel,
+                        theme,
+                    ),
+                ))
                 .when(!filter_is_empty, |el| {
                     el.child(
                         div()

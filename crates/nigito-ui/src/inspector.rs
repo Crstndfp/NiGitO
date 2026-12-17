@@ -12,6 +12,7 @@ use nigito_core::{
 use nigito_session::{FileTreeRow, TabSession, build_file_tree_rows};
 
 use crate::shell::NiGiToShell;
+use crate::text_input::{render_multiline_text, render_single_line_text};
 use crate::theme::GpuiTheme;
 
 fn status_badge(status: FileChangeStatus, theme: GpuiTheme) -> (&'static str, gpui::Rgba) {
@@ -875,6 +876,12 @@ pub fn render_inspector_panel(
 
     let summary_focus = shell.summary_focus_handle();
     let desc_focus = shell.description_focus_handle();
+    let summary_focused = shell.is_field_focused("commit_summary");
+    let desc_focused = shell.is_field_focused("commit_description");
+    let (summary_cursor, summary_sel) =
+        shell.text_cursor_state("commit_summary", &session.commit_summary);
+    let (desc_cursor, desc_sel) =
+        shell.text_cursor_state("commit_description", &session.commit_description);
 
     div()
         .flex()
@@ -1105,7 +1112,11 @@ pub fn render_inspector_panel(
                         .rounded_md()
                         .bg(theme.bg_canvas)
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if summary_focused {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        })
                         .text_xs()
                         .cursor_text()
                         .on_click(cx.listener(|this, _ev, window, cx| {
@@ -1114,22 +1125,17 @@ pub fn render_inspector_panel(
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                             this.handle_commit_summary_key(event, cx);
                         }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(if session.commit_summary.is_empty() {
-                                    theme.text_muted
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(if session.commit_summary.is_empty() {
-                                    "Commit summary (click & type)".to_string()
-                                } else {
-                                    session.commit_summary.clone()
-                                }),
-                        )
+                        .child(div().flex_1().overflow_hidden().child(
+                            render_single_line_text(
+                                &session.commit_summary,
+                                false,
+                                "Commit summary (click & type)",
+                                summary_cursor,
+                                summary_focused,
+                                summary_sel,
+                                theme,
+                            ),
+                        ))
                         .child(
                             div()
                                 .pl_2()
@@ -1147,7 +1153,11 @@ pub fn render_inspector_panel(
                         .rounded_md()
                         .bg(theme.bg_canvas)
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if desc_focused {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        })
                         .text_xs()
                         .cursor_text()
                         .on_click(cx.listener(|this, _ev, window, cx| {
@@ -1156,16 +1166,14 @@ pub fn render_inspector_panel(
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                             this.handle_commit_description_key(event, cx);
                         }))
-                        .text_color(if session.commit_description.is_empty() {
-                            theme.text_muted
-                        } else {
-                            theme.text_secondary
-                        })
-                        .child(if session.commit_description.is_empty() {
-                            "Description (optional)".to_string()
-                        } else {
-                            session.commit_description.clone()
-                        }),
+                        .child(render_multiline_text(
+                            &session.commit_description,
+                            "Description (optional)",
+                            desc_cursor,
+                            desc_focused,
+                            desc_sel,
+                            theme,
+                        )),
                 )
                 .child(
                     div()

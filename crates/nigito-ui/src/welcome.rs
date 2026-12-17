@@ -4,6 +4,7 @@ use gpui::{
 };
 
 use crate::shell::NiGiToShell;
+use crate::text_input::render_single_line_text;
 use crate::theme::GpuiTheme;
 
 fn render_new_tab_input(
@@ -11,17 +12,13 @@ fn render_new_tab_input(
     label: &'static str,
     value: &str,
     placeholder: &'static str,
+    cursor_byte: usize,
+    select_all: bool,
     is_focused: bool,
     field_idx: u8,
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
-    let is_empty = value.is_empty();
-    let display = if is_empty {
-        placeholder.to_string()
-    } else {
-        value.to_string()
-    };
 
     div()
         .flex()
@@ -67,18 +64,20 @@ fn render_new_tab_input(
                     theme.border_subtle
                 })
                 .text_xs()
-                .text_color(if is_empty {
-                    theme.text_muted
-                } else {
-                    theme.text_primary
-                })
                 .overflow_hidden()
-                .whitespace_nowrap()
                 .cursor_text()
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.select_new_tab_clone_field(field_idx, window, cx);
                 }))
-                .child(display),
+                .child(render_single_line_text(
+                    value,
+                    false,
+                    placeholder,
+                    cursor_byte,
+                    is_focused,
+                    select_all,
+                    theme,
+                )),
         )
 }
 
@@ -93,6 +92,8 @@ pub fn render_welcome_view(
     let clone_url = shell.new_tab_clone_url();
     let clone_dest = shell.new_tab_clone_dest();
     let active_field = shell.new_tab_clone_field();
+    let (url_cursor, url_sel) = shell.text_cursor_state("new_tab_url", clone_url);
+    let (dest_cursor, dest_sel) = shell.text_cursor_state("new_tab_dest", clone_dest);
 
     let mut recent_list = div()
         .id("new-tab-recent-scroll")
@@ -263,6 +264,8 @@ pub fn render_welcome_view(
                             "REMOTE URL (git@host:org/repo.git or https://host/org/repo.git)",
                             clone_url,
                             "https://github.com/org/repo.git",
+                            url_cursor,
+                            url_sel,
                             active_field == 0,
                             0,
                             theme,
@@ -279,6 +282,8 @@ pub fn render_welcome_view(
                                     "LOCAL DESTINATION DIRECTORY",
                                     clone_dest,
                                     "/home/cflores/Sources/repos/my-repo",
+                                    dest_cursor,
+                                    dest_sel,
                                     active_field == 1,
                                     1,
                                     theme,

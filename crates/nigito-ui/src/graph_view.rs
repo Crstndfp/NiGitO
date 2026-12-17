@@ -12,6 +12,7 @@ use nigito_session::TabSession;
 use crate::avatars::{author_color_index, author_initials};
 use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
+use crate::text_input::render_single_line_text;
 use crate::theme::GpuiTheme;
 
 /// Fixed uniform row height (in pixels) required by `uniform_list` for O(1) viewport virtualization.
@@ -532,6 +533,8 @@ pub fn render_graph_viewport(
         let search_focus = shell.commit_search_focus_handle();
         let query = session.commit_search_query.clone();
         let is_empty = query.is_empty();
+        let search_focused = shell.is_field_focused("commit_search");
+        let (search_cursor, search_sel) = shell.text_cursor_state("commit_search", &query);
         let match_count = session.commit_search_matches.len();
         let counter_label = if is_empty {
             "Type to search commits".to_string()
@@ -579,12 +582,15 @@ pub fn render_graph_viewport(
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                         this.handle_commit_search_key(event, cx);
                     }))
-                    .child(if is_empty {
-                        "Search commits by message, author, or SHA... (Enter: next, Esc: close)"
-                            .to_string()
-                    } else {
-                        query
-                    }),
+                    .child(render_single_line_text(
+                        &query,
+                        false,
+                        "Search commits by message, author, or SHA... (Enter: next, Esc: close)",
+                        search_cursor,
+                        search_focused,
+                        search_sel,
+                        theme,
+                    )),
             )
             .child(
                 div()

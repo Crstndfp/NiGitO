@@ -11,6 +11,7 @@ pub mod refs_sidebar;
 pub mod shell;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod text_input;
 pub mod theme;
 pub mod toolbar;
 pub mod welcome;
