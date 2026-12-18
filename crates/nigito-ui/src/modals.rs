@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use nigito_core::{
     CommitOid, HostingProviderKind, PullStrategy, PushMode, RefScope, RemoteTransport, ResetMode,
@@ -2107,22 +2107,34 @@ pub fn render_active_modal(
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.handle_modal_key(event, window, cx);
         }))
+        .absolute()
+        .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
-        .bg(theme.bg_elevated)
-        .border_b_1()
-        .border_color(theme.border_strong)
+        .p_6()
+        .bg(rgba(0x0000_0088))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _win, cx| {
+                this.close_modal(cx);
+            }),
+        )
         .child(
             div()
-                .w(px(580.0))
-                .p_4()
+                .id("modal-dialog-card")
+                .occlude()
+                .w(px(560.0))
+                .max_h(px(640.0))
+                .overflow_y_scroll()
+                .p_5()
                 .rounded_lg()
-                .bg(theme.bg_sidebar)
+                .bg(theme.bg_elevated)
                 .border_1()
                 .border_color(theme.border_strong)
-                .when(true, |el| el.child(card_body)),
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(card_body),
         )
 }
 

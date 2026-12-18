@@ -3456,9 +3456,6 @@ impl Render for NiGiToShell {
         if let Some(security_banner) = self.render_security_banner(theme) {
             root = root.child(security_banner);
         }
-        if let Some(modal) = self.active_modal.clone() {
-            root = root.child(render_active_modal(self, &modal, theme, cx));
-        }
 
         if !self.new_tab_open
             && let Some(session) = self.workspace.active_tab()
@@ -3577,6 +3574,10 @@ impl Render for NiGiToShell {
 
         if self.theme_menu_open {
             root = root.child(render_theme_dropdown(self, theme, cx));
+        }
+
+        if let Some(modal) = self.active_modal.clone() {
+            root = root.child(render_active_modal(self, &modal, theme, cx));
         }
 
         root
