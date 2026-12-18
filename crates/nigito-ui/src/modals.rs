@@ -4,7 +4,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::{
-    CommitOid, HostingProviderKind, PullStrategy, PushMode, RemoteTransport, ResetMode,
+    CommitOid, HostingProviderKind, PullStrategy, PushMode, RefScope, RemoteTransport, ResetMode,
 };
 use nigito_session::{build_palette_commands, filter_palette_commands};
 use zeroize::Zeroizing;
@@ -23,6 +23,8 @@ pub enum ActiveModal {
     },
     CreateBranch {
         name: String,
+        base_ref: String,
+        base_picker_open: bool,
     },
     RenameBranch {
         old_name: String,
@@ -258,52 +260,193 @@ pub fn render_active_modal(
             )
             .into_any_element(),
 
-        ActiveModal::CreateBranch { name } => div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_primary)
-                    .child("Create & Checkout Branch"),
-            )
-            .child(render_input_box_with_caret(modal_cursor, 
-                "branch-name-input",
-                "NEW BRANCH NAME (from current HEAD)",
-                name.clone(),
-                "feature/my-new-branch",
-                name.is_empty(),
-                true,
-                0,
-                theme,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    .child(cancel_button(theme, cx))
-                    .child(
-                        div()
-                            .id("branch-submit-btn")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(theme.accent_primary)
-                            .text_xs()
-                            .text_color(theme.accent_text_on_solid)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.submit_create_branch_modal(cx);
-                            }))
-                            .child("Create Branch"),
-                    ),
-            )
-            .into_any_element(),
+        ActiveModal::CreateBranch {
+            name,
+            base_ref,
+            base_picker_open,
+        } => {
+            let mut branch_options: Vec<(String, RefScope, bool)> = shell
+                .workspace()
+                .active_tab()
+                .map(|s| {
+                    s.refs
+                        .iter()
+                        .filter(|r| matches!(r.scope, RefScope::Local | RefScope::Remote))
+                        .map(|r| (r.name.clone(), r.scope, r.is_head))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if branch_options.is_empty() && !base_ref.is_empty() {
+                branch_options.push((base_ref.clone(), RefScope::Local, true));
+            }
+            let current_is_head = branch_options
+                .iter()
+                .any(|(b, _, is_h)| b == base_ref && *is_h);
+
+            let mut picker_list = div()
+                .id("create-branch-base-list")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(theme.border_strong);
+
+            for (idx, (b_name, scope, is_head)) in branch_options.into_iter().enumerate() {
+                let selected = b_name == *base_ref;
+                let pick_name = b_name.clone();
+                let prefix = if is_head {
+                    "●"
+                } else if scope == RefScope::Remote {
+                    "☁"
+                } else {
+                    "⑂"
+                };
+                picker_list = picker_list.child(
+                    div()
+                        .id(("create-branch-base-opt", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.bg_canvas
+                        })
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(if selected {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, win, cx| {
+                            this.select_create_branch_base(pick_name.clone(), win, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(format!("{prefix} {b_name}")),
+                        )
+                        .when(selected, |el| {
+                            el.child(div().text_color(theme.accent_primary).child("✓"))
+                        }),
+                );
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child("Create & Checkout Branch"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("BASE BRANCH"),
+                        )
+                        .child(
+                            div()
+                                .id("create-branch-base-toggle")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_canvas)
+                                .border_1()
+                                .border_color(if *base_picker_open {
+                                    theme.accent_primary
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .hover(move |s| s.border_color(theme.border_strong))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.toggle_create_branch_base_picker(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if current_is_head {
+                                            format!("● {base_ref} (current)")
+                                        } else {
+                                            format!("⑂ {base_ref}")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(if *base_picker_open { "▴" } else { "▾" }),
+                                ),
+                        )
+                        .when(*base_picker_open, |el| el.child(picker_list)),
+                )
+                .child(render_input_box_with_caret(
+                    modal_cursor,
+                    "branch-name-input",
+                    "NEW BRANCH NAME",
+                    name.clone(),
+                    "feature/my-new-branch",
+                    name.is_empty(),
+                    true,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("branch-submit-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.submit_create_branch_modal(cx);
+                                }))
+                                .child("Create Branch"),
+                        ),
+                )
+                .into_any_element()
+        }
 
         ActiveModal::RenameBranch { old_name, new_name } => div()
             .flex()

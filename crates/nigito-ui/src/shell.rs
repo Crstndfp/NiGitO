@@ -36,7 +36,7 @@ use crate::inspector::render_inspector_panel;
 use crate::modals::{ActiveModal, render_active_modal};
 use crate::refs_sidebar::render_refs_sidebar;
 use crate::status_bar::render_status_bar;
-use crate::tab_bar::render_tab_bar;
+use crate::tab_bar::{render_tab_bar, render_theme_dropdown};
 use crate::text_input::{TextInputCursors, TextKeyOutcome};
 use crate::theme::GpuiTheme;
 use crate::toolbar::render_toolbar;
@@ -90,6 +90,7 @@ pub struct NiGiToShell {
     active_modal: Option<ActiveModal>,
     context_menu: Option<CommitContextMenu>,
     branch_context_menu: Option<BranchContextMenu>,
+    theme_menu_open: bool,
     remote_job: Option<ActiveRemoteJob>,
     resizing_panel: Option<ResizeTarget>,
     new_tab_open: bool,
@@ -172,6 +173,7 @@ impl NiGiToShell {
             active_modal: None,
             context_menu: None,
             branch_context_menu: None,
+            theme_menu_open: false,
             remote_job: None,
             resizing_panel: None,
             new_tab_open: false,
@@ -230,7 +232,7 @@ impl NiGiToShell {
             } else {
                 ("modal_clone_dest", destination.as_str())
             }),
-            ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
+            ActiveModal::CreateBranch { name, .. } | ActiveModal::CreateBranchAt { name, .. } => {
                 Some(("modal_branch_name", name.as_str()))
             }
             ActiveModal::RenameBranch { new_name, .. } => {
@@ -318,7 +320,7 @@ impl NiGiToShell {
             } else {
                 ("modal_clone_dest", destination)
             }),
-            ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
+            ActiveModal::CreateBranch { name, .. } | ActiveModal::CreateBranchAt { name, .. } => {
                 Some(("modal_branch_name", name))
             }
             ActiveModal::RenameBranch { new_name, .. } => {
@@ -654,7 +656,27 @@ impl NiGiToShell {
         cx.notify();
     }
 
+    #[must_use]
+    pub fn is_theme_menu_open(&self) -> bool {
+        self.theme_menu_open
+    }
+
+    pub fn toggle_theme_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.branch_context_menu = None;
+        self.theme_menu_open = !self.theme_menu_open;
+        cx.notify();
+    }
+
+    pub fn close_theme_menu(&mut self, cx: &mut Context<Self>) {
+        if self.theme_menu_open {
+            self.theme_menu_open = false;
+            cx.notify();
+        }
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_menu_open = false;
         self.workspace.set_theme_mode(mode);
         self.status_notice = Some(format!("Theme: {}", mode.label()));
         self.persist_settings();
@@ -1172,11 +1194,49 @@ impl NiGiToShell {
     }
 
     pub fn open_create_branch_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base_ref = self
+            .workspace
+            .active_tab()
+            .map(|s| s.tab.active_branch.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.theme_menu_open = false;
         self.active_modal = Some(ActiveModal::CreateBranch {
             name: "feature/".to_string(),
+            base_ref,
+            base_picker_open: false,
         });
         self.modal_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub fn toggle_create_branch_base_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::CreateBranch {
+            base_picker_open, ..
+        }) = self.active_modal.as_mut()
+        {
+            *base_picker_open = !*base_picker_open;
+            cx.notify();
+        }
+    }
+
+    pub fn select_create_branch_base(
+        &mut self,
+        selected_base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveModal::CreateBranch {
+            base_ref,
+            base_picker_open,
+            ..
+        }) = self.active_modal.as_mut()
+        {
+            *base_ref = selected_base;
+            *base_picker_open = false;
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn open_remotes_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1418,14 +1478,32 @@ impl NiGiToShell {
     }
 
     pub fn submit_create_branch_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(ActiveModal::CreateBranch { name }) = self.active_modal.clone() else {
+        let Some(ActiveModal::CreateBranch { name, base_ref, .. }) = self.active_modal.clone()
+        else {
             return;
         };
-        match self.workspace.create_branch_active(&name) {
+        let target_oid = self.workspace.active_tab().and_then(|session| {
+            session
+                .refs
+                .iter()
+                .find(|r| {
+                    matches!(r.scope, RefScope::Local | RefScope::Remote) && r.name == base_ref
+                })
+                .map(|r| r.target.clone())
+        });
+        let result = match target_oid {
+            Some(oid) => self.workspace.create_branch_at_active(&name, &oid, true),
+            None => self.workspace.create_branch_active(&name),
+        };
+        match result {
             Ok(()) => {
                 self.active_modal = None;
                 self.status_error = None;
-                self.status_notice = Some(format!("Created & checked out '{}'", name.trim()));
+                self.status_notice = Some(format!(
+                    "Created & checked out '{}' from '{}'",
+                    name.trim(),
+                    base_ref
+                ));
             }
             Err(err) => self.status_error = Some(err.to_string()),
         }
@@ -2885,6 +2963,11 @@ impl NiGiToShell {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if key == "escape" && self.theme_menu_open {
+            self.theme_menu_open = false;
+            cx.notify();
+            return;
+        }
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
             self.open_command_palette(window, cx);
@@ -3490,6 +3573,10 @@ impl Render for NiGiToShell {
                 theme,
                 cx,
             ));
+        }
+
+        if self.theme_menu_open {
+            root = root.child(render_theme_dropdown(self, theme, cx));
         }
 
         root

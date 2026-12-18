@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    AppContext, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use nigito_core::RefScope;
@@ -152,7 +152,10 @@ pub fn render_refs_sidebar(
                         let ctx_target = branch.target.clone();
                         let ctx_name = branch.name.clone();
                         let checkout_name = branch.name.clone();
+                        let dbl_checkout_name = branch.name.clone();
                         let is_head = branch.is_head;
+                        let ahead = branch.ahead;
+                        let behind = branch.behind;
                         let label = if is_head {
                             format!("● {leaf_name}")
                         } else {
@@ -173,6 +176,7 @@ pub fn render_refs_sidebar(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap_1()
                                 .pl(px(8.0 + (depth as f32) * 14.0))
                                 .pr_2()
                                 .py_1()
@@ -188,8 +192,14 @@ pub fn render_refs_sidebar(
                                 .on_drag(drag_payload, |info, _pos, _win, cx| {
                                     cx.new(|_| info.clone())
                                 })
-                                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                    this.jump_to_commit(&target, cx);
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _win, cx| {
+                                    if ev.click_count() >= 2 {
+                                        if !is_head {
+                                            this.checkout_branch(&dbl_checkout_name, cx);
+                                        }
+                                    } else {
+                                        this.jump_to_commit(&target, cx);
+                                    }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -207,6 +217,7 @@ pub fn render_refs_sidebar(
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_color(if is_head {
@@ -216,10 +227,41 @@ pub fn render_refs_sidebar(
                                         })
                                         .child(label),
                                 )
+                                .when(behind > 0 || ahead > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .flex_shrink_0()
+                                            .when(behind > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .bg(theme.bg_elevated)
+                                                        .text_color(theme.git_warning)
+                                                        .child(format!("↓{behind}")),
+                                                )
+                                            })
+                                            .when(ahead > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .bg(theme.bg_elevated)
+                                                        .text_color(theme.git_added)
+                                                        .child(format!("↑{ahead}")),
+                                                )
+                                            }),
+                                    )
+                                })
                                 .when(!is_head, |el| {
                                     el.child(
                                         div()
                                             .id(("checkout-local-ref", idx))
+                                            .flex_shrink_0()
                                             .px_1()
                                             .rounded_sm()
                                             .text_color(theme.text_muted)
@@ -350,6 +392,7 @@ pub fn render_refs_sidebar(
                         let target = branch.target.clone();
                         let ctx_target = branch.target.clone();
                         let ctx_name = branch.name.clone();
+                        let dbl_remote_name = branch.name.clone();
                         let drag_payload = DraggedBranch {
                             branch_name: branch.name.clone(),
                             accent: theme.border_strong,
@@ -372,8 +415,12 @@ pub fn render_refs_sidebar(
                                 .on_drag(drag_payload, |info, _pos, _win, cx| {
                                     cx.new(|_| info.clone())
                                 })
-                                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                    this.jump_to_commit(&target, cx);
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _win, cx| {
+                                    if ev.click_count() >= 2 {
+                                        this.checkout_remote_branch(&dbl_remote_name, cx);
+                                    } else {
+                                        this.jump_to_commit(&target, cx);
+                                    }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Right,

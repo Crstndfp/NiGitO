@@ -361,8 +361,85 @@ fn caret_bar(theme: GpuiTheme) -> impl IntoElement {
         .bg(theme.accent_primary)
 }
 
+fn render_single_line_parts(
+    before: String,
+    after: String,
+    is_focused: bool,
+    select_all: bool,
+    theme: GpuiTheme,
+) -> AnyElement {
+    if is_focused && select_all {
+        let full = format!("{before}{after}");
+        return div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .bg(theme.accent_soft)
+                            .text_color(theme.text_primary)
+                            .child(full),
+                    ),
+            )
+            .child(caret_bar(theme))
+            .into_any_element();
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_color(theme.text_primary)
+        .when(!before.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(div().flex_shrink_0().child(before)),
+            )
+        })
+        .children(is_focused.then(|| caret_bar(theme)))
+        .when(!after.is_empty(), |el| {
+            el.child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(after),
+            )
+        })
+        .into_any_element()
+}
+
 /// Renders a single-line display string (plain or already masked with `•`) with a visible caret
-/// positioned at `cursor_char_index` (in Unicode scalar values).
+/// positioned at `cursor_char_index` (in Unicode scalar values). Automatically slides overflowing
+/// text to the left so the caret and newly typed characters stay visible.
 pub fn render_single_line_by_char_index(
     display_text: &str,
     placeholder: &str,
@@ -376,27 +453,12 @@ pub fn render_single_line_by_char_index(
             .flex()
             .flex_row()
             .items_center()
+            .w_full()
+            .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap()
             .children(is_focused.then(|| caret_bar(theme)))
             .child(div().text_color(theme.text_muted).child(placeholder.to_string()))
-            .into_any_element();
-    }
-
-    if is_focused && select_all {
-        return div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .bg(theme.accent_soft)
-                    .text_color(theme.text_primary)
-                    .child(display_text.to_string()),
-            )
-            .child(caret_bar(theme))
             .into_any_element();
     }
 
@@ -407,22 +469,12 @@ pub fn render_single_line_by_char_index(
         .unwrap_or(display_text.len());
     let before = display_text[..split_byte].to_string();
     let after = display_text[split_byte..].to_string();
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_color(theme.text_primary)
-        .when(!before.is_empty(), |el| el.child(before))
-        .children(is_focused.then(|| caret_bar(theme)))
-        .when(!after.is_empty(), |el| el.child(after))
-        .into_any_element()
+    render_single_line_parts(before, after, is_focused, select_all, theme)
 }
 
 /// Renders a single-line text input's contents with a visible caret (`|`) when focused.
-/// Supports masked secrets (PAT / SSH passphrase) by mapping the cursor byte offset to character count.
+/// Supports masked secrets (PAT / SSH passphrase) by mapping the cursor byte offset to character count,
+/// and automatically slides overflowing text to the left so the caret stays visible.
 pub fn render_single_line_text(
     raw_text: &str,
     masked: bool,
@@ -437,6 +489,8 @@ pub fn render_single_line_text(
             .flex()
             .flex_row()
             .items_center()
+            .w_full()
+            .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap()
             .children(is_focused.then(|| caret_bar(theme)))
@@ -455,36 +509,7 @@ pub fn render_single_line_text(
     } else {
         (raw_text[..clamped].to_string(), raw_text[clamped..].to_string())
     };
-
-    if is_focused && select_all {
-        let full = format!("{before}{after}");
-        return div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .bg(theme.accent_soft)
-                    .text_color(theme.text_primary)
-                    .child(full),
-            )
-            .child(caret_bar(theme))
-            .into_any_element();
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_color(theme.text_primary)
-        .when(!before.is_empty(), |el| el.child(before))
-        .children(is_focused.then(|| caret_bar(theme)))
-        .when(!after.is_empty(), |el| el.child(after))
-        .into_any_element()
+    render_single_line_parts(before, after, is_focused, select_all, theme)
 }
 
 /// Renders a multi-line text area (e.g. Commit Description) with a visible caret on the exact active line.
