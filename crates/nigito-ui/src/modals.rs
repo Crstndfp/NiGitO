@@ -1,15 +1,16 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use nigito_core::{
-    CommitOid, HostingProviderKind, PullStrategy, PushMode, RemoteTransport, ResetMode,
+    CommitOid, HostingProviderKind, PullStrategy, PushMode, RefScope, RemoteTransport, ResetMode,
 };
 use nigito_session::{build_palette_commands, filter_palette_commands};
 use zeroize::Zeroizing;
 
 use crate::shell::NiGiToShell;
+use crate::text_input::render_single_line_by_char_index;
 use crate::theme::GpuiTheme;
 
 /// Modal dialogs rendered in the Linear/Zed workspace overlay.
@@ -22,6 +23,8 @@ pub enum ActiveModal {
     },
     CreateBranch {
         name: String,
+        base_ref: String,
+        base_picker_open: bool,
     },
     RenameBranch {
         old_name: String,
@@ -87,12 +90,13 @@ pub enum ActiveModal {
     },
 }
 
-fn render_input_box(
+fn render_input_box_with_caret(
+    modal_cursor: (usize, bool),
     id: &'static str,
     label: &'static str,
     value_display: String,
     placeholder: &'static str,
-    is_empty: bool,
+    _is_empty: bool,
     is_focused: bool,
     field_idx: u8,
     theme: GpuiTheme,
@@ -142,22 +146,19 @@ fn render_input_box(
                     theme.border_subtle
                 })
                 .text_xs()
-                .text_color(if is_empty {
-                    theme.text_muted
-                } else {
-                    theme.text_primary
-                })
                 .overflow_hidden()
-                .whitespace_nowrap()
                 .cursor_text()
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.select_modal_field(field_idx, window, cx);
                 }))
-                .child(if is_empty {
-                    placeholder.to_string()
-                } else {
-                    value_display
-                }),
+                .child(render_single_line_by_char_index(
+                    &value_display,
+                    placeholder,
+                    modal_cursor.0,
+                    is_focused,
+                    modal_cursor.1,
+                    theme,
+                )),
         )
 }
 
@@ -169,6 +170,7 @@ pub fn render_active_modal(
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
     let focus = shell.modal_focus_handle();
+    let modal_cursor = shell.active_modal_cursor_char_state();
 
     let card_body = match modal {
         ActiveModal::Clone {
@@ -185,7 +187,7 @@ pub fn render_active_modal(
                     .text_color(theme.text_primary)
                     .child("Clone Remote Repository (SSH / HTTPS)"),
             )
-            .child(render_input_box(
+            .child(render_input_box_with_caret(modal_cursor, 
                 "clone-url-input",
                 "REMOTE URL (git@host:org/repo.git or https://host/org/repo.git)",
                 url.clone(),
@@ -202,7 +204,7 @@ pub fn render_active_modal(
                     .flex_row()
                     .items_end()
                     .gap_2()
-                    .child(div().flex_1().child(render_input_box(
+                    .child(div().flex_1().child(render_input_box_with_caret(modal_cursor, 
                         "clone-dest-input",
                         "LOCAL DESTINATION DIRECTORY",
                         destination.clone(),
@@ -258,52 +260,193 @@ pub fn render_active_modal(
             )
             .into_any_element(),
 
-        ActiveModal::CreateBranch { name } => div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_primary)
-                    .child("Create & Checkout Branch"),
-            )
-            .child(render_input_box(
-                "branch-name-input",
-                "NEW BRANCH NAME (from current HEAD)",
-                name.clone(),
-                "feature/my-new-branch",
-                name.is_empty(),
-                true,
-                0,
-                theme,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    .child(cancel_button(theme, cx))
-                    .child(
-                        div()
-                            .id("branch-submit-btn")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(theme.accent_primary)
-                            .text_xs()
-                            .text_color(theme.accent_text_on_solid)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.submit_create_branch_modal(cx);
-                            }))
-                            .child("Create Branch"),
-                    ),
-            )
-            .into_any_element(),
+        ActiveModal::CreateBranch {
+            name,
+            base_ref,
+            base_picker_open,
+        } => {
+            let mut branch_options: Vec<(String, RefScope, bool)> = shell
+                .workspace()
+                .active_tab()
+                .map(|s| {
+                    s.refs
+                        .iter()
+                        .filter(|r| matches!(r.scope, RefScope::Local | RefScope::Remote))
+                        .map(|r| (r.name.clone(), r.scope, r.is_head))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if branch_options.is_empty() && !base_ref.is_empty() {
+                branch_options.push((base_ref.clone(), RefScope::Local, true));
+            }
+            let current_is_head = branch_options
+                .iter()
+                .any(|(b, _, is_h)| b == base_ref && *is_h);
+
+            let mut picker_list = div()
+                .id("create-branch-base-list")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(theme.border_strong);
+
+            for (idx, (b_name, scope, is_head)) in branch_options.into_iter().enumerate() {
+                let selected = b_name == *base_ref;
+                let pick_name = b_name.clone();
+                let prefix = if is_head {
+                    "●"
+                } else if scope == RefScope::Remote {
+                    "☁"
+                } else {
+                    "⑂"
+                };
+                picker_list = picker_list.child(
+                    div()
+                        .id(("create-branch-base-opt", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            theme.bg_canvas
+                        })
+                        .hover(move |s| s.bg(theme.bg_hover))
+                        .text_xs()
+                        .text_color(if selected {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, win, cx| {
+                            this.select_create_branch_base(pick_name.clone(), win, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(format!("{prefix} {b_name}")),
+                        )
+                        .when(selected, |el| {
+                            el.child(div().text_color(theme.accent_primary).child("✓"))
+                        }),
+                );
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child("Create & Checkout Branch"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("BASE BRANCH"),
+                        )
+                        .child(
+                            div()
+                                .id("create-branch-base-toggle")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.bg_canvas)
+                                .border_1()
+                                .border_color(if *base_picker_open {
+                                    theme.accent_primary
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .hover(move |s| s.border_color(theme.border_strong))
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.toggle_create_branch_base_picker(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if current_is_head {
+                                            format!("● {base_ref} (current)")
+                                        } else {
+                                            format!("⑂ {base_ref}")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(if *base_picker_open { "▴" } else { "▾" }),
+                                ),
+                        )
+                        .when(*base_picker_open, |el| el.child(picker_list)),
+                )
+                .child(render_input_box_with_caret(
+                    modal_cursor,
+                    "branch-name-input",
+                    "NEW BRANCH NAME",
+                    name.clone(),
+                    "feature/my-new-branch",
+                    name.is_empty(),
+                    true,
+                    0,
+                    theme,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(cancel_button(theme, cx))
+                        .child(
+                            div()
+                                .id("branch-submit-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.accent_primary)
+                                .text_xs()
+                                .text_color(theme.accent_text_on_solid)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.submit_create_branch_modal(cx);
+                                }))
+                                .child("Create Branch"),
+                        ),
+                )
+                .into_any_element()
+        }
 
         ActiveModal::RenameBranch { old_name, new_name } => div()
             .flex()
@@ -315,7 +458,7 @@ pub fn render_active_modal(
                     .text_color(theme.text_primary)
                     .child(format!("Rename Branch '{old_name}'")),
             )
-            .child(render_input_box(
+            .child(render_input_box_with_caret(modal_cursor, 
                 "rename-branch-input",
                 "NEW BRANCH NAME",
                 new_name.clone(),
@@ -465,7 +608,7 @@ pub fn render_active_modal(
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(div().w(px(120.0)).child(render_input_box(
+                        .child(div().w(px(120.0)).child(render_input_box_with_caret(modal_cursor, 
                             "remote-name-input",
                             "ALIAS",
                             new_name.clone(),
@@ -476,7 +619,7 @@ pub fn render_active_modal(
                             theme,
                             cx,
                         )))
-                        .child(div().flex_1().child(render_input_box(
+                        .child(div().flex_1().child(render_input_box_with_caret(modal_cursor, 
                             "remote-url-input",
                             "SSH OR HTTPS URL",
                             new_url.clone(),
@@ -641,7 +784,7 @@ pub fn render_active_modal(
                         .text_color(theme.text_secondary)
                         .child("Stored in KWallet / Secret Service (never in .git/config or URLs) and injected via ephemeral 0700 Unix-socket GIT_ASKPASS."),
                 )
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pat-host-input",
                     "HTTPS HOSTNAME",
                     host.clone(),
@@ -652,7 +795,7 @@ pub fn render_active_modal(
                     theme,
                     cx,
                 ))
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pat-user-input",
                     "USERNAME (leave empty for universal 'x-access-token')",
                     username.clone(),
@@ -663,7 +806,7 @@ pub fn render_active_modal(
                     theme,
                     cx,
                 ))
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pat-token-input",
                     "PERSONAL ACCESS TOKEN (MASKED)",
                     masked_token,
@@ -787,7 +930,7 @@ pub fn render_active_modal(
                     .text_color(theme.text_primary)
                     .child(format!("Create & Checkout Branch at {}", target.short())),
             )
-            .child(render_input_box(
+            .child(render_input_box_with_caret(modal_cursor, 
                 "branch-at-name-input",
                 "NEW BRANCH NAME",
                 name.clone(),
@@ -839,7 +982,7 @@ pub fn render_active_modal(
                     .text_color(theme.text_primary)
                     .child(format!("Create Tag at {}", target.short())),
             )
-            .child(render_input_box(
+            .child(render_input_box_with_caret(modal_cursor, 
                 "tag-name-input",
                 "TAG NAME",
                 name.clone(),
@@ -850,7 +993,7 @@ pub fn render_active_modal(
                 theme,
                 cx,
             ))
-            .child(render_input_box(
+            .child(render_input_box_with_caret(modal_cursor, 
                 "tag-msg-input",
                 "ANNOTATION MESSAGE (optional — leave empty for lightweight tag)",
                 message.clone(),
@@ -1279,7 +1422,7 @@ pub fn render_active_modal(
                         .pt_2()
                         .border_t_1()
                         .border_color(theme.border_subtle)
-                        .child(div().flex_1().child(render_input_box(
+                        .child(div().flex_1().child(render_input_box_with_caret(modal_cursor, 
                             "ssh-test-host-input",
                             "TEST SSH HOST (uses bound key or ssh-agent)",
                             test_host.clone(),
@@ -1323,7 +1466,7 @@ pub fn render_active_modal(
                                 .flex()
                                 .flex_row()
                                 .gap_2()
-                                .child(div().flex_1().child(render_input_box(
+                                .child(div().flex_1().child(render_input_box_with_caret(modal_cursor, 
                                     "ssh-new-name-input",
                                     "NEW KEY FILENAME",
                                     new_key_name.clone(),
@@ -1334,7 +1477,7 @@ pub fn render_active_modal(
                                     theme,
                                     cx,
                                 )))
-                                .child(div().flex_1().child(render_input_box(
+                                .child(div().flex_1().child(render_input_box_with_caret(modal_cursor, 
                                     "ssh-comment-input",
                                     "COMMENT / EMAIL",
                                     comment.clone(),
@@ -1346,7 +1489,7 @@ pub fn render_active_modal(
                                     cx,
                                 ))),
                         )
-                        .child(render_input_box(
+                        .child(render_input_box_with_caret(modal_cursor, 
                             "ssh-passphrase-input",
                             "OPTIONAL PASSPHRASE (MASKED — encrypted via 0700 socket & stored in Keyring)",
                             masked_pass,
@@ -1653,7 +1796,7 @@ pub fn render_active_modal(
                         )),
                 )
                 .when(selected_provider == HostingProviderKind::AzureDevOps, |el| {
-                    el.child(render_input_box(
+                    el.child(render_input_box_with_caret(modal_cursor, 
                         "ado-org-input",
                         "AZURE DEVOPS ORGANIZATION (dev.azure.com/<org>)",
                         azure_org.clone(),
@@ -1665,7 +1808,7 @@ pub fn render_active_modal(
                         cx,
                     ))
                 })
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "gh-workspace-filter-input",
                     "FILTER REPOSITORIES (clone target: ~/Sources/repos/<name>)",
                     filter.clone(),
@@ -1723,7 +1866,7 @@ pub fn render_active_modal(
                         .text_color(theme.text_primary)
                         .child(format!("Create Pull Request from '{head_branch}'")),
                 )
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pr-base-branch-input",
                     "BASE BRANCH",
                     base_branch.clone(),
@@ -1734,7 +1877,7 @@ pub fn render_active_modal(
                     theme,
                     cx,
                 ))
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pr-title-input",
                     "PULL REQUEST TITLE",
                     title.clone(),
@@ -1745,7 +1888,7 @@ pub fn render_active_modal(
                     theme,
                     cx,
                 ))
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "pr-body-input",
                     "DESCRIPTION (optional)",
                     body.clone(),
@@ -1942,7 +2085,7 @@ pub fn render_active_modal(
                                 .child("↑/↓ navigate · Enter run · Esc close"),
                         ),
                 )
-                .child(render_input_box(
+                .child(render_input_box_with_caret(modal_cursor, 
                     "command-palette-input",
                     "TYPE A COMMAND, BRANCH, OR TAB NAME",
                     query.clone(),
@@ -1964,22 +2107,34 @@ pub fn render_active_modal(
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.handle_modal_key(event, window, cx);
         }))
+        .absolute()
+        .inset_0()
         .flex()
         .items_center()
         .justify_center()
-        .p_4()
-        .bg(theme.bg_elevated)
-        .border_b_1()
-        .border_color(theme.border_strong)
+        .p_6()
+        .bg(rgba(0x0000_0088))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _win, cx| {
+                this.close_modal(cx);
+            }),
+        )
         .child(
             div()
-                .w(px(580.0))
-                .p_4()
+                .id("modal-dialog-card")
+                .occlude()
+                .w(px(560.0))
+                .max_h(px(640.0))
+                .overflow_y_scroll()
+                .p_5()
                 .rounded_lg()
-                .bg(theme.bg_sidebar)
+                .bg(theme.bg_elevated)
                 .border_1()
                 .border_color(theme.border_strong)
-                .when(true, |el| el.child(card_body)),
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(card_body),
         )
 }
 

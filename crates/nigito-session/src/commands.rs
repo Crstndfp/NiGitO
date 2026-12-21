@@ -1,4 +1,4 @@
-use nigito_core::RefScope;
+use nigito_core::{RefScope, ThemeMode};
 
 use crate::WorkspaceManager;
 
@@ -21,6 +21,7 @@ pub enum CommandAction {
     OpenCloneRepo,
     OpenLocalRepo,
     ToggleTheme,
+    SetTheme(ThemeMode),
     OpenCommitSearch,
     OpenNextConflict,
     RefreshPullRequests,
@@ -202,11 +203,20 @@ pub fn build_palette_commands(workspace: &WorkspaceManager) -> Vec<PaletteComman
     });
     commands.push(PaletteCommand {
         id: "ui.toggle_theme".to_string(),
-        title: "Toggle Light / Dark Theme".to_string(),
+        title: "Cycle Theme (Light / Dark / Monokai Pro)".to_string(),
         category: "Appearance",
         shortcut: None,
         action: CommandAction::ToggleTheme,
     });
+    for &preset in ThemeMode::all_presets() {
+        commands.push(PaletteCommand {
+            id: format!("ui.theme.{}", preset.label().to_ascii_lowercase().replace(' ', "_")),
+            title: format!("Theme: {}", preset.label()),
+            category: "Appearance",
+            shortcut: None,
+            action: CommandAction::SetTheme(preset),
+        });
+    }
 
     // Dynamic tab switching commands
     let active_idx = workspace.active_index();
@@ -318,8 +328,11 @@ mod tests {
             CommandAction::CheckoutBranch("feature/palette".to_string())
         );
 
-        let theme_matches = filter_palette_commands(&all, "appearance light");
+        let theme_matches = filter_palette_commands(&all, "monokai octagon");
         assert_eq!(theme_matches.len(), 1);
-        assert_eq!(theme_matches[0].action, CommandAction::ToggleTheme);
+        assert_eq!(
+            theme_matches[0].action,
+            CommandAction::SetTheme(ThemeMode::MonokaiOctagon)
+        );
     }
 }

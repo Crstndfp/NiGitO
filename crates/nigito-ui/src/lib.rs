@@ -1,5 +1,6 @@
 //! Native GPUI presentation layer for NiGiTo (Linear / Zed aesthetic, Light & Dark themes).
 
+pub mod avatars;
 pub mod conflict_view;
 pub mod context_menu;
 pub mod diff_view;
@@ -8,8 +9,10 @@ pub mod inspector;
 pub mod modals;
 pub mod refs_sidebar;
 pub mod shell;
+pub mod splash;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod text_input;
 pub mod theme;
 pub mod toolbar;
 pub mod welcome;
@@ -32,6 +35,7 @@ pub fn launch_desktop_app(initial_repos: Vec<PathBuf>) {
                 title: Some("NiGiTo".into()),
                 ..Default::default()
             }),
+            app_id: Some("NiGiTo".into()),
             ..Default::default()
         };
 

@@ -2,14 +2,17 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, BorderStyle, Bounds, Context, Corners, Edges, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, size, uniform_list,
+    StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px, quad, size,
+    uniform_list,
 };
 use nigito_core::{BranchRef, RefScope};
 use nigito_graph::GraphRow;
 use nigito_session::TabSession;
 
+use crate::avatars::{author_color_index, author_initials};
 use crate::context_menu::DraggedBranch;
 use crate::shell::NiGiToShell;
+use crate::text_input::render_single_line_text;
 use crate::theme::GpuiTheme;
 
 /// Fixed uniform row height (in pixels) required by `uniform_list` for O(1) viewport virtualization.
@@ -472,11 +475,38 @@ pub fn render_graph_viewport(
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .text_xs()
+                                .child({
+                                    if let Some(avatar_path) =
+                                        this.avatar_path_for_email(&commit.author.email)
+                                    {
+                                        img(avatar_path.clone())
+                                            .size(px(18.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        let badge_bg =
+                                            theme.lane_color(author_color_index(&commit.author.email));
+                                        let initials = author_initials(&commit.author.name);
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(badge_bg)
+                                            .text_color(theme.bg_canvas)
+                                            .text_xs()
+                                            .child(initials)
+                                            .into_any_element()
+                                    }
+                                })
                                 .child(
                                     div()
-                                        .w(px(110.0))
+                                        .w(px(108.0))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_color(theme.text_secondary)
@@ -503,6 +533,8 @@ pub fn render_graph_viewport(
         let search_focus = shell.commit_search_focus_handle();
         let query = session.commit_search_query.clone();
         let is_empty = query.is_empty();
+        let search_focused = shell.is_field_focused("commit_search");
+        let (search_cursor, search_sel) = shell.text_cursor_state("commit_search", &query);
         let match_count = session.commit_search_matches.len();
         let counter_label = if is_empty {
             "Type to search commits".to_string()
@@ -550,12 +582,15 @@ pub fn render_graph_viewport(
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                         this.handle_commit_search_key(event, cx);
                     }))
-                    .child(if is_empty {
-                        "Search commits by message, author, or SHA... (Enter: next, Esc: close)"
-                            .to_string()
-                    } else {
-                        query
-                    }),
+                    .child(render_single_line_text(
+                        &query,
+                        false,
+                        "Search commits by message, author, or SHA... (Enter: next, Esc: close)",
+                        search_cursor,
+                        search_focused,
+                        search_sel,
+                        theme,
+                    )),
             )
             .child(
                 div()

@@ -6,13 +6,15 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, div, px,
 };
 use nigito_core::{
     CancellationToken, CommitOid, ConflictResolutionChoice, CoreError, CreatePullRequestInput,
     DiffViewMode, FileListViewMode, GitRemotePort, HostingProviderKind, PullRequestMergeMethod,
-    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeTokens,
+    PullStrategy, PushMode, RedactedSecret, RefScope, RemoteProgress, ResetMode, ThemeMode,
+    ThemeTokens,
 };
 use nigito_git::{AzureDevOpsProvider, checkout_hosted_pr, provider_for};
 use nigito_security::{SshKeyManager, trust_and_append_ssh_host_key};
@@ -22,6 +24,7 @@ use nigito_session::{
 };
 use zeroize::Zeroizing;
 
+use crate::avatars::{AvatarCache, fetch_github_avatar_to_cache};
 use crate::conflict_view::render_conflict_viewport;
 
 use crate::context_menu::{
@@ -32,19 +35,51 @@ use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
 use crate::modals::{ActiveModal, render_active_modal};
 use crate::refs_sidebar::render_refs_sidebar;
+use crate::splash::{SPLASH_DURATION, StartupSplash, render_startup_splash};
 use crate::status_bar::render_status_bar;
-use crate::tab_bar::render_tab_bar;
+use crate::tab_bar::{render_tab_bar, render_theme_dropdown};
+use crate::text_input::{TextInputCursors, TextKeyOutcome};
 use crate::theme::GpuiTheme;
 use crate::toolbar::render_toolbar;
 use crate::welcome::render_welcome_view;
 
 const WORKTREE_WATCH_INTERVAL: Duration = Duration::from_millis(1_500);
 
+const MODAL_FIELD_KEYS: &[&str] = &[
+    "modal_clone_url",
+    "modal_clone_dest",
+    "modal_branch_name",
+    "modal_rename_branch",
+    "modal_tag_name",
+    "modal_tag_msg",
+    "modal_remote_name",
+    "modal_remote_url",
+    "modal_pat_host",
+    "modal_pat_user",
+    "modal_pat_token",
+    "modal_ssh_name",
+    "modal_ssh_comment",
+    "modal_ssh_passphrase",
+    "modal_ssh_test_host",
+    "modal_hosting_org",
+    "modal_hosting_filter",
+    "modal_pr_base",
+    "modal_pr_title",
+    "modal_pr_body",
+    "modal_palette_query",
+];
+
 /// Live state for a non-blocking remote operation (`Clone`, `Fetch`, `Pull`, `Push`).
 struct ActiveRemoteJob {
     label: String,
     progress: Arc<Mutex<String>>,
     cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeTarget {
+    Left,
+    Right,
 }
 
 /// Root GPUI view orchestrating the Linear/Zed-inspired NiGiTo shell.
@@ -56,15 +91,26 @@ pub struct NiGiToShell {
     active_modal: Option<ActiveModal>,
     context_menu: Option<CommitContextMenu>,
     branch_context_menu: Option<BranchContextMenu>,
+    theme_menu_open: bool,
     remote_job: Option<ActiveRemoteJob>,
+    resizing_panel: Option<ResizeTarget>,
+    new_tab_open: bool,
+    new_tab_clone_url: String,
+    new_tab_clone_dest: String,
+    new_tab_clone_field: u8,
     graph_scroll_handle: UniformListScrollHandle,
     filter_focus: FocusHandle,
     summary_focus: FocusHandle,
     description_focus: FocusHandle,
     modal_focus: FocusHandle,
     commit_search_focus: FocusHandle,
+    new_tab_focus: FocusHandle,
     root_focus: FocusHandle,
+    text_cursors: TextInputCursors,
+    focused_text_field: Option<&'static str>,
     ui_font_family: SharedString,
+    avatar_cache: AvatarCache,
+    startup_splash: Option<StartupSplash>,
 }
 
 fn resolve_system_ui_font(cx: &mut Context<NiGiToShell>) -> SharedString {
@@ -119,7 +165,18 @@ impl NiGiToShell {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPLASH_DURATION).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.startup_splash.take().is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
         let ui_font_family = resolve_system_ui_font(cx);
+        let is_light_theme = workspace.theme_mode() == ThemeMode::Light;
 
         Self {
             workspace,
@@ -129,15 +186,232 @@ impl NiGiToShell {
             active_modal: None,
             context_menu: None,
             branch_context_menu: None,
+            theme_menu_open: false,
             remote_job: None,
+            resizing_panel: None,
+            new_tab_open: false,
+            new_tab_clone_url: String::new(),
+            new_tab_clone_dest: String::new(),
+            new_tab_clone_field: 0,
             graph_scroll_handle: UniformListScrollHandle::new(),
             filter_focus: cx.focus_handle(),
             summary_focus: cx.focus_handle(),
             description_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
             commit_search_focus: cx.focus_handle(),
+            new_tab_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
+            text_cursors: TextInputCursors::default(),
+            focused_text_field: None,
             ui_font_family,
+            avatar_cache: AvatarCache::default(),
+            startup_splash: Some(StartupSplash::new(is_light_theme)),
+        }
+    }
+
+    pub fn dismiss_startup_splash(&mut self, cx: &mut Context<Self>) {
+        if self.startup_splash.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[must_use]
+    pub fn is_field_focused(&self, field_key: &'static str) -> bool {
+        if self.active_modal.is_some() || self.new_tab_open {
+            return false;
+        }
+        self.focused_text_field == Some(field_key)
+    }
+
+    #[must_use]
+    pub fn text_cursor_state(&self, field_key: &'static str, text: &str) -> (usize, bool) {
+        self.text_cursors.state(field_key, text)
+    }
+
+    #[must_use]
+    pub fn active_modal_cursor_char_state(&self) -> (usize, bool) {
+        let Some(modal) = self.active_modal.as_ref() else {
+            return (0, false);
+        };
+        let Some((field_key, raw)) = Self::active_modal_field_ref(modal) else {
+            return (0, false);
+        };
+        let (byte_pos, select_all) = self.text_cursors.state(field_key, raw);
+        let char_pos = raw.get(..byte_pos).map_or(raw.chars().count(), |s| s.chars().count());
+        (char_pos, select_all)
+    }
+
+    fn active_modal_field_ref(modal: &ActiveModal) -> Option<(&'static str, &str)> {
+        match modal {
+            ActiveModal::Clone {
+                url,
+                destination,
+                active_field,
+            } => Some(if *active_field == 0 {
+                ("modal_clone_url", url.as_str())
+            } else {
+                ("modal_clone_dest", destination.as_str())
+            }),
+            ActiveModal::CreateBranch { name, .. } | ActiveModal::CreateBranchAt { name, .. } => {
+                Some(("modal_branch_name", name.as_str()))
+            }
+            ActiveModal::RenameBranch { new_name, .. } => {
+                Some(("modal_rename_branch", new_name.as_str()))
+            }
+            ActiveModal::CreateTagAt {
+                name,
+                message,
+                active_field,
+                ..
+            } => Some(if *active_field == 0 {
+                ("modal_tag_name", name.as_str())
+            } else {
+                ("modal_tag_msg", message.as_str())
+            }),
+            ActiveModal::Remotes {
+                new_name,
+                new_url,
+                active_field,
+            } => Some(if *active_field == 0 {
+                ("modal_remote_name", new_name.as_str())
+            } else {
+                ("modal_remote_url", new_url.as_str())
+            }),
+            ActiveModal::PatCredentials {
+                host,
+                username,
+                token,
+                active_field,
+            } => Some(match *active_field {
+                0 => ("modal_pat_host", host.as_str()),
+                1 => ("modal_pat_user", username.as_str()),
+                _ => ("modal_pat_token", token.as_str()),
+            }),
+            ActiveModal::SshKeys {
+                new_key_name,
+                comment,
+                passphrase,
+                test_host,
+                active_field,
+            } => Some(match *active_field {
+                0 => ("modal_ssh_name", new_key_name.as_str()),
+                1 => ("modal_ssh_comment", comment.as_str()),
+                2 => ("modal_ssh_passphrase", passphrase.as_str()),
+                _ => ("modal_ssh_test_host", test_host.as_str()),
+            }),
+            ActiveModal::GitHubWorkspace {
+                azure_org,
+                filter,
+                active_field,
+                ..
+            } => Some(if *active_field == 1 {
+                ("modal_hosting_org", azure_org.as_str())
+            } else {
+                ("modal_hosting_filter", filter.as_str())
+            }),
+            ActiveModal::CreatePullRequest {
+                title,
+                body,
+                base_branch,
+                active_field,
+                ..
+            } => Some(match *active_field {
+                0 => ("modal_pr_base", base_branch.as_str()),
+                1 => ("modal_pr_title", title.as_str()),
+                _ => ("modal_pr_body", body.as_str()),
+            }),
+            ActiveModal::CommandPalette { query, .. } => {
+                Some(("modal_palette_query", query.as_str()))
+            }
+            ActiveModal::SshHostKeyPrompt { .. }
+            | ActiveModal::ConfirmHardReset { .. }
+            | ActiveModal::BranchDropAction { .. } => None,
+        }
+    }
+
+    fn active_modal_field_mut(modal: &mut ActiveModal) -> Option<(&'static str, &mut String)> {
+        match modal {
+            ActiveModal::Clone {
+                url,
+                destination,
+                active_field,
+            } => Some(if *active_field == 0 {
+                ("modal_clone_url", url)
+            } else {
+                ("modal_clone_dest", destination)
+            }),
+            ActiveModal::CreateBranch { name, .. } | ActiveModal::CreateBranchAt { name, .. } => {
+                Some(("modal_branch_name", name))
+            }
+            ActiveModal::RenameBranch { new_name, .. } => {
+                Some(("modal_rename_branch", new_name))
+            }
+            ActiveModal::CreateTagAt {
+                name,
+                message,
+                active_field,
+                ..
+            } => Some(if *active_field == 0 {
+                ("modal_tag_name", name)
+            } else {
+                ("modal_tag_msg", message)
+            }),
+            ActiveModal::Remotes {
+                new_name,
+                new_url,
+                active_field,
+            } => Some(if *active_field == 0 {
+                ("modal_remote_name", new_name)
+            } else {
+                ("modal_remote_url", new_url)
+            }),
+            ActiveModal::PatCredentials {
+                host,
+                username,
+                token,
+                active_field,
+            } => Some(match *active_field {
+                0 => ("modal_pat_host", host),
+                1 => ("modal_pat_user", username),
+                _ => ("modal_pat_token", &mut *token),
+            }),
+            ActiveModal::SshKeys {
+                new_key_name,
+                comment,
+                passphrase,
+                test_host,
+                active_field,
+            } => Some(match *active_field {
+                0 => ("modal_ssh_name", new_key_name),
+                1 => ("modal_ssh_comment", comment),
+                2 => ("modal_ssh_passphrase", &mut *passphrase),
+                _ => ("modal_ssh_test_host", test_host),
+            }),
+            ActiveModal::GitHubWorkspace {
+                azure_org,
+                filter,
+                active_field,
+                ..
+            } => Some(if *active_field == 1 {
+                ("modal_hosting_org", azure_org)
+            } else {
+                ("modal_hosting_filter", filter)
+            }),
+            ActiveModal::CreatePullRequest {
+                title,
+                body,
+                base_branch,
+                active_field,
+                ..
+            } => Some(match *active_field {
+                0 => ("modal_pr_base", base_branch),
+                1 => ("modal_pr_title", title),
+                _ => ("modal_pr_body", body),
+            }),
+            ActiveModal::CommandPalette { query, .. } => Some(("modal_palette_query", query)),
+            ActiveModal::SshHostKeyPrompt { .. }
+            | ActiveModal::ConfirmHardReset { .. }
+            | ActiveModal::BranchDropAction { .. } => None,
         }
     }
 
@@ -181,6 +455,207 @@ impl NiGiToShell {
         self.commit_search_focus.clone()
     }
 
+    #[must_use]
+    pub fn new_tab_focus_handle(&self) -> FocusHandle {
+        self.new_tab_focus.clone()
+    }
+
+    #[must_use]
+    pub fn is_new_tab_open(&self) -> bool {
+        self.new_tab_open
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_url(&self) -> &str {
+        &self.new_tab_clone_url
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_dest(&self) -> &str {
+        &self.new_tab_clone_dest
+    }
+
+    #[must_use]
+    pub fn new_tab_clone_field(&self) -> u8 {
+        self.new_tab_clone_field
+    }
+
+    pub fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.branch_context_menu = None;
+        self.active_modal = None;
+        self.new_tab_open = true;
+        if self.new_tab_clone_dest.is_empty() {
+            self.new_tab_clone_dest = self.default_repos_root().display().to_string();
+        }
+        self.new_tab_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_new_tab(&mut self, cx: &mut Context<Self>) {
+        self.new_tab_open = false;
+        cx.notify();
+    }
+
+    pub fn select_new_tab_clone_field(
+        &mut self,
+        field: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_tab_clone_field = field;
+        self.new_tab_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn paste_into_new_tab_clone_field(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = Self::read_clipboard_line(cx) else {
+            return;
+        };
+        if self.new_tab_clone_field == 0 {
+            self.text_cursors
+                .insert_str("new_tab_url", &mut self.new_tab_clone_url, &clip);
+        } else {
+            self.text_cursors
+                .insert_str("new_tab_dest", &mut self.new_tab_clone_dest, &clip);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_new_tab_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if !self.workspace.tabs().is_empty() {
+                self.new_tab_open = false;
+                cx.notify();
+            }
+            return;
+        }
+        if key == "tab" {
+            self.new_tab_clone_field = (self.new_tab_clone_field + 1) % 2;
+            cx.notify();
+            return;
+        }
+        if key == "enter" {
+            self.submit_new_tab_clone(cx);
+            return;
+        }
+        let clip = Self::read_clipboard_line(cx);
+        let (field_key, buf) = if self.new_tab_clone_field == 0 {
+            ("new_tab_url", &mut self.new_tab_clone_url)
+        } else {
+            ("new_tab_dest", &mut self.new_tab_clone_dest)
+        };
+        match self
+            .text_cursors
+            .handle_key(field_key, buf, event, clip.as_deref(), false)
+        {
+            TextKeyOutcome::Changed => cx.notify(),
+            TextKeyOutcome::CopyRequested => {
+                cx.write_to_clipboard(ClipboardItem::new_string(buf.clone()));
+            }
+            TextKeyOutcome::Unhandled => {}
+        }
+    }
+
+    pub fn prompt_new_tab_clone_destination(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Parent Folder for Clone".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let repo_slug = shell
+                    .new_tab_clone_url
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .rsplit(['/', ':'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("cloned-repo");
+                shell.new_tab_clone_dest = folder.join(repo_slug).display().to_string();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_new_tab_clone(&mut self, cx: &mut Context<Self>) {
+        let url = self.new_tab_clone_url.trim().to_string();
+        let dest_raw = self.new_tab_clone_dest.trim().to_string();
+        if url.is_empty() || dest_raw.is_empty() {
+            self.status_error =
+                Some("Remote URL and local destination directory are required".to_string());
+            cx.notify();
+            return;
+        }
+        let mut dest = PathBuf::from(&dest_raw);
+        // If user left the parent repos folder selected, append the repository slug automatically.
+        if dest.is_dir() && !dest.join(".git").exists() {
+            let slug = url
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .rsplit(['/', ':'])
+                .next()
+                .filter(|s| !s.is_empty());
+            if let Some(slug) = slug {
+                dest = dest.join(slug);
+            }
+        }
+        self.new_tab_clone_url.clear();
+        self.new_tab_open = false;
+        let adapter = self.workspace.remote_adapter();
+        self.spawn_remote_job(
+            format!("Cloning {url}"),
+            false,
+            move |cancel, progress_cb| {
+                adapter
+                    .clone_repo(&url, &dest, cancel, Some(progress_cb))
+                    .map(|tab| Some(tab.root_path))
+            },
+            cx,
+        );
+    }
+
+    fn start_panel_resize(&mut self, target: ResizeTarget, cx: &mut Context<Self>) {
+        self.resizing_panel = Some(target);
+        cx.notify();
+    }
+
+    fn handle_panel_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.resizing_panel else {
+            return;
+        };
+        let win_w: f32 = window.viewport_size().width.into();
+        let mouse_x: f32 = event.position.x.into();
+        match target {
+            ResizeTarget::Left => self.workspace.set_left_panel_width(mouse_x),
+            ResizeTarget::Right => self.workspace.set_right_panel_width(win_w - mouse_x),
+        }
+        cx.notify();
+    }
+
+    fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_panel.take().is_some() {
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
     fn persist_settings(&self) {
         if let Err(err) = self.settings_store.save(&self.workspace.to_settings()) {
             tracing::warn!(error = %err, "failed to persist workspace settings");
@@ -195,12 +670,95 @@ impl NiGiToShell {
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.workspace.toggle_light_dark();
+        let next = self.workspace.cycle_theme_preset();
+        self.status_notice = Some(format!("Theme: {}", next.label()));
         self.persist_settings();
         cx.notify();
     }
 
+    #[must_use]
+    pub fn is_theme_menu_open(&self) -> bool {
+        self.theme_menu_open
+    }
+
+    pub fn toggle_theme_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.branch_context_menu = None;
+        self.theme_menu_open = !self.theme_menu_open;
+        cx.notify();
+    }
+
+    pub fn close_theme_menu(&mut self, cx: &mut Context<Self>) {
+        if self.theme_menu_open {
+            self.theme_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_menu_open = false;
+        self.workspace.set_theme_mode(mode);
+        self.status_notice = Some(format!("Theme: {}", mode.label()));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn avatar_path_for_email(&self, email: &str) -> Option<&PathBuf> {
+        self.avatar_cache.get(email)
+    }
+
+    /// Triggers background non-blocking GitHub avatar downloads for unique commit author emails in the active tab.
+    fn prefetch_active_tab_avatars(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.active_tab() else {
+            return;
+        };
+        let mut emails: Vec<String> = Vec::new();
+        for commit in session.commits.iter().take(120) {
+            let email = commit.author.email.trim().to_ascii_lowercase();
+            if self.avatar_cache.needs_fetch(&email) && !emails.contains(&email) {
+                emails.push(email);
+            }
+            if emails.len() >= 12 {
+                break;
+            }
+        }
+        if emails.is_empty() {
+            return;
+        }
+        for email in &emails {
+            self.avatar_cache.mark_in_flight(email);
+        }
+        let github_pat = self.workspace.github_pat().ok().flatten();
+        let bg_task = cx.background_executor().spawn(async move {
+            emails
+                .into_iter()
+                .map(|email| {
+                    let path = fetch_github_avatar_to_cache(&email, github_pat.as_ref());
+                    (email, path)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = bg_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                let mut any_found = false;
+                for (email, path) in results {
+                    if path.is_some() {
+                        any_found = true;
+                    }
+                    shell.avatar_cache.insert_result(&email, path);
+                }
+                if any_found {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.new_tab_open = false;
         self.workspace.select_tab(idx);
         self.status_error = None;
         self.status_notice = None;
@@ -220,6 +778,7 @@ impl NiGiToShell {
     pub fn open_repository_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match self.workspace.open_local_repository(&path) {
             Ok(_) => {
+                self.new_tab_open = false;
                 self.status_error = None;
                 self.graph_scroll_handle
                     .scroll_to_item(0, ScrollStrategy::Top);
@@ -318,44 +877,51 @@ impl NiGiToShell {
         }
     }
 
-    pub fn focus_refs_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_branch_folder(&mut self, folder_key: String, cx: &mut Context<Self>) {
+        if let Some(session) = self.workspace.active_tab_mut() {
+            if !session.collapsed_branch_folders.remove(&folder_key) {
+                session.collapsed_branch_folders.insert(folder_key);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn focus_refs_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused_text_field = Some("refs_filter");
         self.filter_focus.focus(window, cx);
+        cx.notify();
     }
 
     pub fn clear_refs_filter(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.workspace.active_tab_mut() {
             session.refs_filter.clear();
+            self.text_cursors.clear_field("refs_filter");
             cx.notify();
         }
     }
 
     pub fn handle_refs_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
-            if let Some(clip) = Self::read_clipboard_line(cx)
-                && let Some(session) = self.workspace.active_tab_mut()
-            {
-                session.refs_filter.push_str(&clip);
-                cx.notify();
-            }
+        self.focused_text_field = Some("refs_filter");
+        if event.keystroke.key.as_str() == "escape" {
+            self.clear_refs_filter(cx);
             return;
         }
+        let clip = Self::read_clipboard_line(cx);
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            session.refs_filter.pop();
-            cx.notify();
-        } else if key == "escape" {
-            session.refs_filter.clear();
-            cx.notify();
-        } else if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-            && let Some(ref text) = event.keystroke.key_char
-        {
-            session.refs_filter.push_str(text);
-            cx.notify();
+        match self.text_cursors.handle_key(
+            "refs_filter",
+            &mut session.refs_filter,
+            event,
+            clip.as_deref(),
+            false,
+        ) {
+            TextKeyOutcome::Changed => cx.notify(),
+            TextKeyOutcome::CopyRequested => {
+                cx.write_to_clipboard(ClipboardItem::new_string(session.refs_filter.clone()));
+            }
+            TextKeyOutcome::Unhandled => {}
         }
     }
 
@@ -473,83 +1039,87 @@ impl NiGiToShell {
         }
     }
 
-    pub fn focus_commit_summary(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_commit_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused_text_field = Some("commit_summary");
         self.summary_focus.focus(window, cx);
+        cx.notify();
     }
 
-    pub fn focus_commit_description(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_commit_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused_text_field = Some("commit_description");
         self.description_focus.focus(window, cx);
+        cx.notify();
     }
 
     pub fn handle_commit_summary_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
-            if let Some(clip) = Self::read_clipboard_line(cx)
-                && let Some(session) = self.workspace.active_tab_mut()
-            {
-                session.commit_summary.push_str(&clip);
+        self.focused_text_field = Some("commit_summary");
+        let key = event.keystroke.key.as_str();
+        if key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+        {
+            self.submit_commit(cx);
+            return;
+        }
+        if key == "escape" {
+            if let Some(session) = self.workspace.active_tab_mut() {
+                session.commit_summary.clear();
+                self.text_cursors.clear_field("commit_summary");
                 cx.notify();
             }
             return;
         }
+        let clip = Self::read_clipboard_line(cx);
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            session.commit_summary.pop();
-            cx.notify();
-        } else if key == "escape" {
-            session.commit_summary.clear();
-            cx.notify();
-        } else if key == "enter" && event.keystroke.modifiers.control {
-            self.submit_commit(cx);
-        } else if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-            && let Some(ref text) = event.keystroke.key_char
-        {
-            session.commit_summary.push_str(text);
-            cx.notify();
+        match self.text_cursors.handle_key(
+            "commit_summary",
+            &mut session.commit_summary,
+            event,
+            clip.as_deref(),
+            false,
+        ) {
+            TextKeyOutcome::Changed => cx.notify(),
+            TextKeyOutcome::CopyRequested => {
+                cx.write_to_clipboard(ClipboardItem::new_string(session.commit_summary.clone()));
+            }
+            TextKeyOutcome::Unhandled => {}
         }
     }
 
     pub fn handle_commit_description_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.control && event.keystroke.key == "v" {
-            if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text())
-                && let Some(session) = self.workspace.active_tab_mut()
-            {
-                session.commit_description.push_str(&clip);
-                cx.notify();
-            }
+        self.focused_text_field = Some("commit_description");
+        if event.keystroke.key.as_str() == "enter"
+            && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+        {
+            self.submit_commit(cx);
             return;
         }
+        let clip = cx.read_from_clipboard().and_then(|i| i.text());
         let Some(session) = self.workspace.active_tab_mut() else {
             return;
         };
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            session.commit_description.pop();
-            cx.notify();
-        } else if key == "enter" {
-            if event.keystroke.modifiers.control {
-                self.submit_commit(cx);
-            } else {
-                session.commit_description.push('\n');
-                cx.notify();
+        match self.text_cursors.handle_key(
+            "commit_description",
+            &mut session.commit_description,
+            event,
+            clip.as_deref(),
+            true,
+        ) {
+            TextKeyOutcome::Changed => cx.notify(),
+            TextKeyOutcome::CopyRequested => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    session.commit_description.clone(),
+                ));
             }
-        } else if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-            && let Some(ref text) = event.keystroke.key_char
-        {
-            session.commit_description.push_str(text);
-            cx.notify();
+            TextKeyOutcome::Unhandled => {}
         }
     }
 
     pub fn submit_commit(&mut self, cx: &mut Context<Self>) {
         match self.workspace.commit_active() {
             Ok(oid) => {
+                self.text_cursors.clear_field("commit_summary");
+                self.text_cursors.clear_field("commit_description");
                 self.status_error = None;
                 self.status_notice = Some(format!("Committed {}", oid.short()));
                 self.graph_scroll_handle
@@ -644,11 +1214,49 @@ impl NiGiToShell {
     }
 
     pub fn open_create_branch_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base_ref = self
+            .workspace
+            .active_tab()
+            .map(|s| s.tab.active_branch.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.theme_menu_open = false;
         self.active_modal = Some(ActiveModal::CreateBranch {
             name: "feature/".to_string(),
+            base_ref,
+            base_picker_open: false,
         });
         self.modal_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub fn toggle_create_branch_base_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::CreateBranch {
+            base_picker_open, ..
+        }) = self.active_modal.as_mut()
+        {
+            *base_picker_open = !*base_picker_open;
+            cx.notify();
+        }
+    }
+
+    pub fn select_create_branch_base(
+        &mut self,
+        selected_base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveModal::CreateBranch {
+            base_ref,
+            base_picker_open,
+            ..
+        }) = self.active_modal.as_mut()
+        {
+            *base_ref = selected_base;
+            *base_picker_open = false;
+            self.modal_focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn open_remotes_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -686,6 +1294,7 @@ impl NiGiToShell {
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
+        self.text_cursors.reset_prefix(MODAL_FIELD_KEYS);
         cx.notify();
     }
 
@@ -717,110 +1326,14 @@ impl NiGiToShell {
         let Some(clip) = Self::read_clipboard_line(cx) else {
             return;
         };
-        self.append_text_to_active_modal(&clip);
-        cx.notify();
-    }
-
-    fn append_text_to_active_modal(&mut self, text: &str) {
-        let Some(modal) = self.active_modal.as_mut() else {
-            return;
-        };
-        match modal {
-            ActiveModal::Clone {
-                url,
-                destination,
-                active_field,
-            } => {
-                if *active_field == 0 {
-                    url.push_str(text);
-                } else {
-                    destination.push_str(text);
-                }
+        if let Some(modal) = self.active_modal.as_mut() {
+            if let Some((field_key, buf)) = Self::active_modal_field_mut(modal) {
+                self.text_cursors.insert_str(field_key, buf, &clip);
             }
-            ActiveModal::CreateBranch { name } | ActiveModal::CreateBranchAt { name, .. } => {
-                name.push_str(text);
-            }
-            ActiveModal::RenameBranch { new_name, .. } => {
-                new_name.push_str(text);
-            }
-            ActiveModal::CreateTagAt {
-                name,
-                message,
-                active_field,
-                ..
-            } => {
-                if *active_field == 0 {
-                    name.push_str(text);
-                } else {
-                    message.push_str(text);
-                }
-            }
-            ActiveModal::Remotes {
-                new_name,
-                new_url,
-                active_field,
-            } => {
-                if *active_field == 0 {
-                    new_name.push_str(text);
-                } else {
-                    new_url.push_str(text);
-                }
-            }
-            ActiveModal::PatCredentials {
-                host,
-                username,
-                token,
-                active_field,
-            } => match *active_field {
-                0 => host.push_str(text),
-                1 => username.push_str(text),
-                _ => token.push_str(text),
-            },
-            ActiveModal::SshKeys {
-                new_key_name,
-                comment,
-                passphrase,
-                test_host,
-                active_field,
-            } => match *active_field {
-                0 => new_key_name.push_str(text),
-                1 => comment.push_str(text),
-                2 => passphrase.push_str(text),
-                _ => test_host.push_str(text),
-            },
-            ActiveModal::GitHubWorkspace {
-                azure_org,
-                filter,
-                active_field,
-                ..
-            } => {
-                if *active_field == 1 {
-                    azure_org.push_str(text);
-                } else {
-                    filter.push_str(text);
-                }
-            }
-            ActiveModal::CreatePullRequest {
-                title,
-                body,
-                base_branch,
-                active_field,
-                ..
-            } => match *active_field {
-                0 => base_branch.push_str(text),
-                1 => title.push_str(text),
-                _ => body.push_str(text),
-            },
-            ActiveModal::CommandPalette {
-                query,
-                selected_index,
-            } => {
-                query.push_str(text);
+            if let ActiveModal::CommandPalette { selected_index, .. } = modal {
                 *selected_index = 0;
             }
-            ActiveModal::SshHostKeyPrompt { .. }
-            | ActiveModal::ConfirmHardReset { .. }
-            | ActiveModal::BranchDropAction { .. } => {}
+            cx.notify();
         }
     }
 
@@ -833,10 +1346,6 @@ impl NiGiToShell {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.close_modal(cx);
-            return;
-        }
-        if event.keystroke.modifiers.control && key == "v" {
-            self.paste_into_modal_field(cx);
             return;
         }
         if let Some(ActiveModal::CommandPalette {
@@ -887,130 +1396,6 @@ impl NiGiToShell {
             }
             return;
         }
-        if key == "backspace" {
-            if let Some(modal) = self.active_modal.as_mut() {
-                match modal {
-                    ActiveModal::Clone {
-                        url,
-                        destination,
-                        active_field,
-                    } => {
-                        if *active_field == 0 {
-                            url.pop();
-                        } else {
-                            destination.pop();
-                        }
-                    }
-                    ActiveModal::CreateBranch { name }
-                    | ActiveModal::CreateBranchAt { name, .. } => {
-                        name.pop();
-                    }
-                    ActiveModal::RenameBranch { new_name, .. } => {
-                        new_name.pop();
-                    }
-                    ActiveModal::CreateTagAt {
-                        name,
-                        message,
-                        active_field,
-                        ..
-                    } => {
-                        if *active_field == 0 {
-                            name.pop();
-                        } else {
-                            message.pop();
-                        }
-                    }
-                    ActiveModal::Remotes {
-                        new_name,
-                        new_url,
-                        active_field,
-                    } => {
-                        if *active_field == 0 {
-                            new_name.pop();
-                        } else {
-                            new_url.pop();
-                        }
-                    }
-                    ActiveModal::PatCredentials {
-                        host,
-                        username,
-                        token,
-                        active_field,
-                    } => match *active_field {
-                        0 => {
-                            host.pop();
-                        }
-                        1 => {
-                            username.pop();
-                        }
-                        _ => {
-                            token.pop();
-                        }
-                    },
-                    ActiveModal::SshKeys {
-                        new_key_name,
-                        comment,
-                        passphrase,
-                        test_host,
-                        active_field,
-                    } => match *active_field {
-                        0 => {
-                            new_key_name.pop();
-                        }
-                        1 => {
-                            comment.pop();
-                        }
-                        2 => {
-                            passphrase.pop();
-                        }
-                        _ => {
-                            test_host.pop();
-                        }
-                    },
-                    ActiveModal::GitHubWorkspace {
-                        azure_org,
-                        filter,
-                        active_field,
-                        ..
-                    } => {
-                        if *active_field == 1 {
-                            azure_org.pop();
-                        } else {
-                            filter.pop();
-                        }
-                    }
-                    ActiveModal::CreatePullRequest {
-                        title,
-                        body,
-                        base_branch,
-                        active_field,
-                        ..
-                    } => match *active_field {
-                        0 => {
-                            base_branch.pop();
-                        }
-                        1 => {
-                            title.pop();
-                        }
-                        _ => {
-                            body.pop();
-                        }
-                    },
-                    ActiveModal::CommandPalette {
-                        query,
-                        selected_index,
-                    } => {
-                        query.pop();
-                        *selected_index = 0;
-                    }
-                    ActiveModal::SshHostKeyPrompt { .. }
-                    | ActiveModal::ConfirmHardReset { .. }
-                    | ActiveModal::BranchDropAction { .. } => {}
-                }
-                cx.notify();
-            }
-            return;
-        }
         if key == "enter" {
             match self.active_modal {
                 Some(ActiveModal::Clone { .. }) => self.submit_clone_modal(cx),
@@ -1031,7 +1416,9 @@ impl NiGiToShell {
                 }) => {
                     let all = build_palette_commands(&self.workspace);
                     let filtered = filter_palette_commands(&all, query);
-                    if let Some(cmd) = filtered.get(selected_index.min(filtered.len().saturating_sub(1))) {
+                    if let Some(cmd) =
+                        filtered.get(selected_index.min(filtered.len().saturating_sub(1)))
+                    {
                         let action = cmd.action.clone();
                         self.execute_palette_action(action, window, cx);
                     }
@@ -1040,12 +1427,37 @@ impl NiGiToShell {
             }
             return;
         }
-        if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-            && let Some(ref text) = event.keystroke.key_char
+
+        let clip = Self::read_clipboard_line(cx);
+        let mut copy_text: Option<String> = None;
+        let mut changed = false;
+
+        if let Some(modal) = self.active_modal.as_mut()
+            && let Some((field_key, buf)) = Self::active_modal_field_mut(modal)
         {
-            self.append_text_to_active_modal(text);
+            match self
+                .text_cursors
+                .handle_key(field_key, buf, event, clip.as_deref(), false)
+            {
+                TextKeyOutcome::Changed => {
+                    changed = true;
+                    if let ActiveModal::CommandPalette { selected_index, .. } = modal {
+                        *selected_index = 0;
+                    }
+                }
+                TextKeyOutcome::CopyRequested => {
+                    if field_key != "modal_pat_token" && field_key != "modal_ssh_passphrase" {
+                        copy_text = Some(buf.clone());
+                    }
+                }
+                TextKeyOutcome::Unhandled => {}
+            }
+        }
+
+        if let Some(text) = copy_text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1086,14 +1498,32 @@ impl NiGiToShell {
     }
 
     pub fn submit_create_branch_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(ActiveModal::CreateBranch { name }) = self.active_modal.clone() else {
+        let Some(ActiveModal::CreateBranch { name, base_ref, .. }) = self.active_modal.clone()
+        else {
             return;
         };
-        match self.workspace.create_branch_active(&name) {
+        let target_oid = self.workspace.active_tab().and_then(|session| {
+            session
+                .refs
+                .iter()
+                .find(|r| {
+                    matches!(r.scope, RefScope::Local | RefScope::Remote) && r.name == base_ref
+                })
+                .map(|r| r.target.clone())
+        });
+        let result = match target_oid {
+            Some(oid) => self.workspace.create_branch_at_active(&name, &oid, true),
+            None => self.workspace.create_branch_active(&name),
+        };
+        match result {
             Ok(()) => {
                 self.active_modal = None;
                 self.status_error = None;
-                self.status_notice = Some(format!("Created & checked out '{}'", name.trim()));
+                self.status_notice = Some(format!(
+                    "Created & checked out '{}' from '{}'",
+                    name.trim(),
+                    base_ref
+                ));
             }
             Err(err) => self.status_error = Some(err.to_string()),
         }
@@ -2553,6 +2983,17 @@ impl NiGiToShell {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if self.startup_splash.is_some()
+            && matches!(key, "escape" | "space" | "enter")
+        {
+            self.dismiss_startup_splash(cx);
+            return;
+        }
+        if key == "escape" && self.theme_menu_open {
+            self.theme_menu_open = false;
+            cx.notify();
+            return;
+        }
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
             self.open_command_palette(window, cx);
@@ -2592,9 +3033,10 @@ impl NiGiToShell {
             CommandAction::OpenGitHubWorkspace => self.open_github_workspace_modal(window, cx),
             CommandAction::OpenSshKeys => self.open_ssh_keys_modal(window, cx),
             CommandAction::OpenPatVault => self.open_pat_modal(None, window, cx),
-            CommandAction::OpenCloneRepo => self.open_clone_modal(window, cx),
+            CommandAction::OpenCloneRepo => self.open_new_tab(window, cx),
             CommandAction::OpenLocalRepo => self.prompt_open_repository(cx),
             CommandAction::ToggleTheme => self.toggle_theme(cx),
+            CommandAction::SetTheme(mode) => self.set_theme_mode(mode, cx),
             CommandAction::OpenCommitSearch => self.open_commit_search(window, cx),
             CommandAction::OpenNextConflict => self.open_next_conflict(cx),
             CommandAction::RefreshPullRequests => self.trigger_refresh_pull_requests(cx),
@@ -2607,6 +3049,7 @@ impl NiGiToShell {
 
     pub fn open_commit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.focused_text_field = Some("commit_search");
         if let Some(session) = self.workspace.active_tab_mut() {
             session.clear_inline_diff();
             session.commit_search_open = true;
@@ -2616,6 +3059,10 @@ impl NiGiToShell {
     }
 
     pub fn close_commit_search(&mut self, cx: &mut Context<Self>) {
+        if self.focused_text_field == Some("commit_search") {
+            self.focused_text_field = None;
+        }
+        self.text_cursors.clear_field("commit_search");
         if let Some(session) = self.workspace.active_tab_mut() {
             session.clear_commit_search();
             cx.notify();
@@ -2636,6 +3083,7 @@ impl NiGiToShell {
     }
 
     pub fn handle_commit_search_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        self.focused_text_field = Some("commit_search");
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.close_commit_search(cx);
@@ -2646,52 +3094,40 @@ impl NiGiToShell {
             self.step_commit_search(forward, cx);
             return;
         }
-        if event.keystroke.modifiers.control && key == "v" {
-            if let Some(clip) = Self::read_clipboard_line(cx) {
-                let first_match = self.workspace.active_tab_mut().and_then(|s| {
-                    let mut next_q = s.commit_search_query.clone();
-                    next_q.push_str(&clip);
-                    s.update_commit_search(next_q)
-                });
-                if let Some(commit_idx) = first_match {
-                    self.workspace.select_commit_active(commit_idx);
-                    self.graph_scroll_handle
-                        .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+        let clip = Self::read_clipboard_line(cx);
+        let Some(mut next_q) = self
+            .workspace
+            .active_tab()
+            .map(|s| s.commit_search_query.clone())
+        else {
+            return;
+        };
+        let prev_q = next_q.clone();
+        match self.text_cursors.handle_key(
+            "commit_search",
+            &mut next_q,
+            event,
+            clip.as_deref(),
+            false,
+        ) {
+            TextKeyOutcome::Changed => {
+                if next_q != prev_q {
+                    let first_match = self
+                        .workspace
+                        .active_tab_mut()
+                        .and_then(|s| s.update_commit_search(next_q));
+                    if let Some(commit_idx) = first_match {
+                        self.workspace.select_commit_active(commit_idx);
+                        self.graph_scroll_handle
+                            .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+                    }
                 }
                 cx.notify();
             }
-            return;
-        }
-        if key == "backspace" {
-            let first_match = self.workspace.active_tab_mut().and_then(|s| {
-                let mut next_q = s.commit_search_query.clone();
-                next_q.pop();
-                s.update_commit_search(next_q)
-            });
-            if let Some(commit_idx) = first_match {
-                self.workspace.select_commit_active(commit_idx);
-                self.graph_scroll_handle
-                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
+            TextKeyOutcome::CopyRequested => {
+                cx.write_to_clipboard(ClipboardItem::new_string(next_q));
             }
-            cx.notify();
-            return;
-        }
-        if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform
-            && let Some(ref text) = event.keystroke.key_char
-        {
-            let first_match = self.workspace.active_tab_mut().and_then(|s| {
-                let mut next_q = s.commit_search_query.clone();
-                next_q.push_str(text);
-                s.update_commit_search(next_q)
-            });
-            if let Some(commit_idx) = first_match {
-                self.workspace.select_commit_active(commit_idx);
-                self.graph_scroll_handle
-                    .scroll_to_item(commit_idx + 1, ScrollStrategy::Center);
-            }
-            cx.notify();
+            TextKeyOutcome::Unhandled => {}
         }
     }
 
@@ -3002,6 +3438,7 @@ impl NiGiToShell {
 
 impl Render for NiGiToShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prefetch_active_tab_avatars(cx);
         let theme = self.resolved_theme();
         let win_size = window.viewport_size();
 
@@ -3011,6 +3448,15 @@ impl Render for NiGiToShell {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_global_key(event, window, cx);
             }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.handle_panel_resize_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    this.finish_panel_resize(cx);
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -3036,11 +3482,15 @@ impl Render for NiGiToShell {
         if let Some(security_banner) = self.render_security_banner(theme) {
             root = root.child(security_banner);
         }
-        if let Some(modal) = self.active_modal.clone() {
-            root = root.child(render_active_modal(self, &modal, theme, cx));
-        }
 
-        if let Some(session) = self.workspace.active_tab() {
+        if !self.new_tab_open
+            && let Some(session) = self.workspace.active_tab()
+        {
+            let left_w = self.workspace.left_panel_width();
+            let right_w = self.workspace.right_panel_width();
+            let resizing_left = self.resizing_panel == Some(ResizeTarget::Left);
+            let resizing_right = self.resizing_panel == Some(ResizeTarget::Right);
+
             let center_pane = if let Some(ref conflict) = session.selected_conflict {
                 render_conflict_viewport(conflict, theme, cx).into_any_element()
             } else if let (Some(diff), Some((_, source))) =
@@ -3052,6 +3502,44 @@ impl Render for NiGiToShell {
                 render_graph_viewport(self, session, theme, cx).into_any_element()
             };
 
+            let left_resize_handle = div()
+                .id("left-panel-resize-handle")
+                .w(px(5.0))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .bg(if resizing_left {
+                    theme.accent_primary
+                } else {
+                    theme.bg_canvas
+                })
+                .hover(move |s| s.bg(theme.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.start_panel_resize(ResizeTarget::Left, cx);
+                    }),
+                );
+
+            let right_resize_handle = div()
+                .id("right-panel-resize-handle")
+                .w(px(5.0))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .bg(if resizing_right {
+                    theme.accent_primary
+                } else {
+                    theme.bg_canvas
+                })
+                .hover(move |s| s.bg(theme.accent_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.start_panel_resize(ResizeTarget::Right, cx);
+                    }),
+                );
+
             root = root.child(
                 div()
                     .flex()
@@ -3059,9 +3547,11 @@ impl Render for NiGiToShell {
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .child(render_refs_sidebar(self, session, theme, cx))
+                    .child(render_refs_sidebar(self, session, left_w, theme, cx))
+                    .child(left_resize_handle)
                     .child(center_pane)
-                    .child(render_inspector_panel(self, session, theme, cx)),
+                    .child(right_resize_handle)
+                    .child(render_inspector_panel(self, session, right_w, theme, cx)),
             );
         } else {
             root = root.child(render_welcome_view(self, theme, cx));
@@ -3094,13 +3584,30 @@ impl Render for NiGiToShell {
                 .active_tab()
                 .map(|s| s.tab.active_branch.clone())
                 .unwrap_or_else(|| "HEAD".to_string());
+            let hosted_repo = self
+                .workspace
+                .active_tab()
+                .and_then(|s| s.hosted_repo());
             root = root.child(render_branch_context_menu(
                 bmenu,
                 &active_branch,
+                hosted_repo.as_ref(),
                 win_size,
                 theme,
                 cx,
             ));
+        }
+
+        if self.theme_menu_open {
+            root = root.child(render_theme_dropdown(self, theme, cx));
+        }
+
+        if let Some(modal) = self.active_modal.clone() {
+            root = root.child(render_active_modal(self, &modal, theme, cx));
+        }
+
+        if let Some(ref splash) = self.startup_splash {
+            root = root.child(render_startup_splash(splash, theme, cx));
         }
 
         root

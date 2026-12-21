@@ -12,6 +12,7 @@ use nigito_core::{
 use nigito_session::{FileTreeRow, TabSession, build_file_tree_rows};
 
 use crate::shell::NiGiToShell;
+use crate::text_input::{render_multiline_text, render_single_line_text};
 use crate::theme::GpuiTheme;
 
 fn status_badge(status: FileChangeStatus, theme: GpuiTheme) -> (&'static str, gpui::Rgba) {
@@ -254,6 +255,7 @@ fn render_file_section(
 pub fn render_inspector_panel(
     shell: &NiGiToShell,
     session: &TabSession,
+    panel_width: f32,
     theme: GpuiTheme,
     cx: &mut Context<NiGiToShell>,
 ) -> impl IntoElement {
@@ -280,7 +282,8 @@ pub fn render_inspector_panel(
         return div()
             .flex()
             .flex_col()
-            .w(px(356.0))
+            .w(px(panel_width))
+            .flex_shrink_0()
             .h_full()
             .p_3()
             .gap_3()
@@ -560,7 +563,8 @@ pub fn render_inspector_panel(
         return div()
             .flex()
             .flex_col()
-            .w(px(356.0))
+            .w(px(panel_width))
+            .flex_shrink_0()
             .h_full()
             .p_3()
             .gap_3()
@@ -650,12 +654,71 @@ pub fn render_inspector_panel(
                     .gap_1p5()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(format!(
-                                "CHANGED FILES ({})",
-                                session.selected_commit_files.len()
-                            )),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "CHANGED FILES ({})",
+                                        session.selected_commit_files.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("commit-files-mode-path")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(if session.file_view_mode == FileListViewMode::Path {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.bg_elevated
+                                            })
+                                            .text_xs()
+                                            .text_color(if session.file_view_mode == FileListViewMode::Path {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.set_file_view_mode(FileListViewMode::Path, cx);
+                                            }))
+                                            .child("Path"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("commit-files-mode-tree")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(if session.file_view_mode == FileListViewMode::Tree {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.bg_elevated
+                                            })
+                                            .text_xs()
+                                            .text_color(if session.file_view_mode == FileListViewMode::Tree {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.set_file_view_mode(FileListViewMode::Tree, cx);
+                                            }))
+                                            .child("Tree"),
+                                    ),
+                            ),
                     )
                     .child({
                         let mut file_list = div()
@@ -673,6 +736,68 @@ pub fn render_inspector_panel(
                                     .text_color(theme.text_muted)
                                     .child("No file changes in this commit."),
                             );
+                        } else if session.file_view_mode == FileListViewMode::Tree {
+                            let tree_rows = build_file_tree_rows(&session.selected_commit_files);
+                            for (idx, row) in tree_rows.into_iter().enumerate() {
+                                match row {
+                                    FileTreeRow::Folder { depth, name } => {
+                                        file_list = file_list.child(
+                                            div()
+                                                .pl(px(8.0 + (depth as f32) * 12.0))
+                                                .py_0p5()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child(format!("▾ {name}/")),
+                                        );
+                                    }
+                                    FileTreeRow::File {
+                                        depth,
+                                        file_name,
+                                        entry,
+                                    } => {
+                                        let (badge, color) = status_badge(entry.status, theme);
+                                        let path = entry.path.clone();
+                                        let is_active = session
+                                            .selected_diff_target
+                                            .as_ref()
+                                            .is_some_and(|(p, s)| {
+                                                p == &entry.path && matches!(s, DiffSource::Commit(_))
+                                            });
+                                        file_list = file_list.child(
+                                            div()
+                                                .id(("commit-file-tree-row", idx))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .pl(px(8.0 + (depth as f32) * 12.0))
+                                                .pr_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .bg(if is_active {
+                                                    theme.bg_active
+                                                } else {
+                                                    theme.bg_panel
+                                                })
+                                                .hover(move |s| s.bg(theme.bg_hover))
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                    this.select_commit_diff_file(path.clone(), cx);
+                                                }))
+                                                .child(div().w(px(14.0)).text_color(color).child(badge))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_color(theme.text_primary)
+                                                        .child(file_name),
+                                                ),
+                                        );
+                                    }
+                                }
+                            }
                         } else {
                             for (idx, file) in session.selected_commit_files.iter().enumerate() {
                                 let (badge, color) = status_badge(file.status, theme);
@@ -751,12 +876,19 @@ pub fn render_inspector_panel(
 
     let summary_focus = shell.summary_focus_handle();
     let desc_focus = shell.description_focus_handle();
+    let summary_focused = shell.is_field_focused("commit_summary");
+    let desc_focused = shell.is_field_focused("commit_description");
+    let (summary_cursor, summary_sel) =
+        shell.text_cursor_state("commit_summary", &session.commit_summary);
+    let (desc_cursor, desc_sel) =
+        shell.text_cursor_state("commit_description", &session.commit_description);
 
     div()
         .flex()
         .flex_col()
         .justify_between()
-        .w(px(356.0))
+        .w(px(panel_width))
+        .flex_shrink_0()
         .h_full()
         .bg(theme.bg_panel)
         .border_l_1()
@@ -980,7 +1112,11 @@ pub fn render_inspector_panel(
                         .rounded_md()
                         .bg(theme.bg_canvas)
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if summary_focused {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        })
                         .text_xs()
                         .cursor_text()
                         .on_click(cx.listener(|this, _ev, window, cx| {
@@ -989,22 +1125,17 @@ pub fn render_inspector_panel(
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                             this.handle_commit_summary_key(event, cx);
                         }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(if session.commit_summary.is_empty() {
-                                    theme.text_muted
-                                } else {
-                                    theme.text_primary
-                                })
-                                .child(if session.commit_summary.is_empty() {
-                                    "Commit summary (click & type)".to_string()
-                                } else {
-                                    session.commit_summary.clone()
-                                }),
-                        )
+                        .child(div().flex_1().overflow_hidden().child(
+                            render_single_line_text(
+                                &session.commit_summary,
+                                false,
+                                "Commit summary (click & type)",
+                                summary_cursor,
+                                summary_focused,
+                                summary_sel,
+                                theme,
+                            ),
+                        ))
                         .child(
                             div()
                                 .pl_2()
@@ -1022,7 +1153,11 @@ pub fn render_inspector_panel(
                         .rounded_md()
                         .bg(theme.bg_canvas)
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if desc_focused {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        })
                         .text_xs()
                         .cursor_text()
                         .on_click(cx.listener(|this, _ev, window, cx| {
@@ -1031,16 +1166,14 @@ pub fn render_inspector_panel(
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _win, cx| {
                             this.handle_commit_description_key(event, cx);
                         }))
-                        .text_color(if session.commit_description.is_empty() {
-                            theme.text_muted
-                        } else {
-                            theme.text_secondary
-                        })
-                        .child(if session.commit_description.is_empty() {
-                            "Description (optional)".to_string()
-                        } else {
-                            session.commit_description.clone()
-                        }),
+                        .child(render_multiline_text(
+                            &session.commit_description,
+                            "Description (optional)",
+                            desc_cursor,
+                            desc_focused,
+                            desc_sel,
+                            theme,
+                        )),
                 )
                 .child(
                     div()

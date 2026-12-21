@@ -8,7 +8,7 @@ pub mod diff_layout;
 pub mod settings;
 pub mod tree_view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,8 +38,11 @@ pub use diff_layout::{
     InlineDiffRow, SideBySideCell, SideBySideRow, build_inline_rows, build_side_by_side_rows,
     diff_line_stats,
 };
-pub use settings::{AppSettings, JsonFileSettingsStore, MAX_RECENT_REPOS, SettingsStore};
-pub use tree_view::{FileTreeRow, build_file_tree_rows};
+pub use settings::{
+    AppSettings, DEFAULT_LEFT_PANEL_WIDTH, DEFAULT_RIGHT_PANEL_WIDTH, JsonFileSettingsStore,
+    MAX_RECENT_REPOS, SettingsStore,
+};
+pub use tree_view::{BranchTreeRow, FileTreeRow, build_branch_tree_rows, build_file_tree_rows};
 
 /// Number of commits loaded per page to keep startup instantaneous on large repositories.
 pub const DEFAULT_COMMIT_PAGE_SIZE: usize = 500;
@@ -83,6 +86,7 @@ pub struct TabSession {
     pub tags_expanded: bool,
     pub stashes_expanded: bool,
     pub prs_expanded: bool,
+    pub collapsed_branch_folders: HashSet<String>,
     pub refs_filter: String,
     pub commit_search_open: bool,
     pub commit_search_query: String,
@@ -127,6 +131,7 @@ impl TabSession {
             tags_expanded: false,
             stashes_expanded: true,
             prs_expanded: true,
+            collapsed_branch_folders: HashSet::new(),
             refs_filter: String::new(),
             commit_search_open: false,
             commit_search_query: String::new(),
@@ -517,6 +522,8 @@ pub struct WorkspaceManager {
     repo_ssh_keys: HashMap<PathBuf, PathBuf>,
     workspace_provider: HostingProviderKind,
     github_workspace_repos: Vec<HostedRepo>,
+    left_panel_width: u16,
+    right_panel_width: u16,
 }
 
 impl Default for WorkspaceManager {
@@ -539,7 +546,27 @@ impl WorkspaceManager {
             repo_ssh_keys: HashMap::new(),
             workspace_provider: HostingProviderKind::GitHub,
             github_workspace_repos: Vec::new(),
+            left_panel_width: DEFAULT_LEFT_PANEL_WIDTH,
+            right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
         }
+    }
+
+    #[must_use]
+    pub fn left_panel_width(&self) -> f32 {
+        f32::from(self.left_panel_width)
+    }
+
+    #[must_use]
+    pub fn right_panel_width(&self) -> f32 {
+        f32::from(self.right_panel_width)
+    }
+
+    pub fn set_left_panel_width(&mut self, width: f32) {
+        self.left_panel_width = width.round().clamp(180.0, 480.0) as u16;
+    }
+
+    pub fn set_right_panel_width(&mut self, width: f32) {
+        self.right_panel_width = width.round().clamp(260.0, 620.0) as u16;
     }
 
     #[must_use]
@@ -702,7 +729,13 @@ impl WorkspaceManager {
         self.theme_mode = match self.theme_mode {
             ThemeMode::Dark | ThemeMode::System => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
+            other => other.next_preset(),
         };
+        self.theme_mode
+    }
+
+    pub fn cycle_theme_preset(&mut self) -> ThemeMode {
+        self.theme_mode = self.theme_mode.next_preset();
         self.theme_mode
     }
 
@@ -710,6 +743,8 @@ impl WorkspaceManager {
         self.theme_mode = settings.theme_mode;
         self.default_ssh_key = settings.default_ssh_key.clone();
         self.repo_ssh_keys = settings.repo_ssh_keys.clone();
+        self.left_panel_width = settings.left_panel_width.clamp(180, 480);
+        self.right_panel_width = settings.right_panel_width.clamp(260, 620);
         self.recent_repos = settings
             .recent_repos
             .iter()
@@ -745,6 +780,8 @@ impl WorkspaceManager {
             recent_repos: self.recent_repos.clone(),
             default_ssh_key: self.default_ssh_key.clone(),
             repo_ssh_keys: self.repo_ssh_keys.clone(),
+            left_panel_width: self.left_panel_width,
+            right_panel_width: self.right_panel_width,
         }
     }
 

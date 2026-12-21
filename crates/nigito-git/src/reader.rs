@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::process::Command;
 
 use gix::bstr::ByteSlice;
 use gix::revision::walk::Sorting;
@@ -37,6 +38,25 @@ impl GixGitReader {
     fn parse_oid(id: gix::ObjectId) -> CoreResult<CommitOid> {
         CommitOid::new(id.to_hex().to_string())
             .map_err(|err| CoreError::GitReadFailed(format!("invalid object id: {err}")))
+    }
+
+    fn read_branch_tracking(repo_path: &Path) -> HashMap<String, (Option<String>, u32, u32)> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track,nobracket)",
+                "refs/heads",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                parse_for_each_ref_tracking(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => HashMap::new(),
+        }
     }
 
     fn split_commit_message(raw: &[u8]) -> (String, Option<String>) {
@@ -122,6 +142,7 @@ impl GitReadPort for GixGitReader {
             .all()
             .map_err(|err| CoreError::GitReadFailed(format!("failed to iterate references: {err}")))?;
 
+        let tracking = Self::read_branch_tracking(repo_path);
         let mut results = Vec::new();
 
         for mut reference in iter.flatten() {
@@ -154,15 +175,23 @@ impl GitReadPort for GixGitReader {
             };
 
             let is_head = head_ref_name.as_deref() == Some(full_name.as_str());
+            let (upstream, ahead, behind) = if scope == RefScope::Local {
+                tracking
+                    .get(&short_name)
+                    .cloned()
+                    .unwrap_or((None, 0, 0))
+            } else {
+                (None, 0, 0)
+            };
             results.push(BranchRef {
                 name: short_name,
                 full_name,
                 scope,
                 target,
                 is_head,
-                upstream: None,
-                ahead: 0,
-                behind: 0,
+                upstream,
+                ahead,
+                behind,
             });
         }
 
@@ -355,6 +384,35 @@ impl GitReadPort for GixGitReader {
     }
 }
 
+fn parse_for_each_ref_tracking(raw: &str) -> HashMap<String, (Option<String>, u32, u32)> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let Some(branch) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let track = parts.next().map(str::trim).unwrap_or("");
+
+        let mut ahead = 0u32;
+        let mut behind = 0u32;
+        for segment in track.split(',') {
+            let seg = segment.trim();
+            if let Some(n) = seg.strip_prefix("ahead ") {
+                ahead = n.trim().parse().unwrap_or(0);
+            } else if let Some(n) = seg.strip_prefix("behind ") {
+                behind = n.trim().parse().unwrap_or(0);
+            }
+        }
+        map.insert(branch.to_string(), (upstream, ahead, behind));
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -456,5 +514,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn parses_for_each_ref_ahead_behind_tracking() {
+        let sample = "\
+develop\torigin/develop\tahead 2, behind 5
+main\torigin/main\tbehind 3
+feature/ui\torigin/feature/ui\tahead 4
+feature/gone\torigin/feature/gone\tgone
+feature/local\t\t
+";
+        let map = parse_for_each_ref_tracking(sample);
+        assert_eq!(
+            map.get("develop"),
+            Some(&(Some("origin/develop".to_string()), 2, 5))
+        );
+        assert_eq!(
+            map.get("main"),
+            Some(&(Some("origin/main".to_string()), 0, 3))
+        );
+        assert_eq!(
+            map.get("feature/ui"),
+            Some(&(Some("origin/feature/ui".to_string()), 4, 0))
+        );
+        assert_eq!(
+            map.get("feature/gone"),
+            Some(&(Some("origin/feature/gone".to_string()), 0, 0))
+        );
+        assert_eq!(map.get("feature/local"), Some(&(None, 0, 0)));
     }
 }
