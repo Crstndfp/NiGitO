@@ -9,6 +9,7 @@ pub mod inspector;
 pub mod modals;
 pub mod refs_sidebar;
 pub mod shell;
+pub mod splash;
 pub mod status_bar;
 pub mod tab_bar;
 pub mod text_input;
@@ -34,6 +35,7 @@ pub fn launch_desktop_app(initial_repos: Vec<PathBuf>) {
                 title: Some("NiGiTo".into()),
                 ..Default::default()
             }),
+            app_id: Some("NiGiTo".into()),
             ..Default::default()
         };
 

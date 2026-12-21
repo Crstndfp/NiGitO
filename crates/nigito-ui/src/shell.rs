@@ -35,6 +35,7 @@ use crate::graph_view::render_graph_viewport;
 use crate::inspector::render_inspector_panel;
 use crate::modals::{ActiveModal, render_active_modal};
 use crate::refs_sidebar::render_refs_sidebar;
+use crate::splash::{SPLASH_DURATION, StartupSplash, render_startup_splash};
 use crate::status_bar::render_status_bar;
 use crate::tab_bar::{render_tab_bar, render_theme_dropdown};
 use crate::text_input::{TextInputCursors, TextKeyOutcome};
@@ -109,6 +110,7 @@ pub struct NiGiToShell {
     focused_text_field: Option<&'static str>,
     ui_font_family: SharedString,
     avatar_cache: AvatarCache,
+    startup_splash: Option<StartupSplash>,
 }
 
 fn resolve_system_ui_font(cx: &mut Context<NiGiToShell>) -> SharedString {
@@ -163,7 +165,18 @@ impl NiGiToShell {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPLASH_DURATION).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.startup_splash.take().is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
         let ui_font_family = resolve_system_ui_font(cx);
+        let is_light_theme = workspace.theme_mode() == ThemeMode::Light;
 
         Self {
             workspace,
@@ -192,6 +205,13 @@ impl NiGiToShell {
             focused_text_field: None,
             ui_font_family,
             avatar_cache: AvatarCache::default(),
+            startup_splash: Some(StartupSplash::new(is_light_theme)),
+        }
+    }
+
+    pub fn dismiss_startup_splash(&mut self, cx: &mut Context<Self>) {
+        if self.startup_splash.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -2963,6 +2983,12 @@ impl NiGiToShell {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if self.startup_splash.is_some()
+            && matches!(key, "escape" | "space" | "enter")
+        {
+            self.dismiss_startup_splash(cx);
+            return;
+        }
         if key == "escape" && self.theme_menu_open {
             self.theme_menu_open = false;
             cx.notify();
@@ -3578,6 +3604,10 @@ impl Render for NiGiToShell {
 
         if let Some(modal) = self.active_modal.clone() {
             root = root.child(render_active_modal(self, &modal, theme, cx));
+        }
+
+        if let Some(ref splash) = self.startup_splash {
+            root = root.child(render_startup_splash(splash, theme, cx));
         }
 
         root
