@@ -4,7 +4,7 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc="Fast, secure native Rust + GPUI desktop Git client"
 arch=('x86_64' 'aarch64')
-url="https://github.com/cflores/NiGiTo"
+url="https://github.com/Crstndfp/NiGitO"
 license=('CC-BY-NC-SA-4.0')
 depends=(
   'git'
