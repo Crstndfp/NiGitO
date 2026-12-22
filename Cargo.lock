@@ -3983,7 +3983,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nigito"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "nigito-security",
  "nigito-ui",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-git"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gix",
  "nigito-core",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-graph"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "nigito-core",
  "serde",
@@ -4020,7 +4020,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-security"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "nigito-core",
  "oo7",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-session"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "nigito-core",
  "nigito-git",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "nigito-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gpui",
  "gpui_platform",

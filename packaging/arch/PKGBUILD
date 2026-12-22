@@ -1,11 +1,11 @@
 # Maintainer: Carlos Flores <cflores@nigito.dev>
 pkgname=nigito
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Fast, secure native Rust + GPUI desktop Git client"
 arch=('x86_64' 'aarch64')
 url="https://github.com/cflores/NiGiTo"
-license=('MIT' 'Apache-2.0')
+license=('CC-BY-NC-SA-4.0')
 depends=(
   'git'
   'openssh'

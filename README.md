@@ -66,3 +66,12 @@ cargo build --release -p nigito
 # Or build an Arch Linux package
 cd packaging/arch && makepkg -si
 ```
+
+
+## License
+
+NiGiTo is licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC-BY-NC-SA-4.0`)**. See [LICENSE](LICENSE) for full terms.
+
+- Free to use, study, modify, and share for **non-commercial purposes**.
+- **Commercial use / monetization is not permitted** without explicit permission from the author.
+- Any derivative work or reuse of the codebase must remain **open source under the same license (ShareAlike)**.
